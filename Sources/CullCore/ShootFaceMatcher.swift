@@ -116,7 +116,8 @@ public enum ShootFaceMatcher {
                   let transform = alignment(from: points, to: template) else { continue }
             let residual = zip(points, template).reduce(0.0) { sum, pair in
                 let projected = pair.0.applying(transform)
-                return sum + pow(projected.x - pair.1.x, 2) + pow(projected.y - pair.1.y, 2)
+                let dx = Double(projected.x - pair.1.x), dy = Double(projected.y - pair.1.y)
+                return sum + dx * dx + dy * dy
             }
             guard sqrt(residual / 5) <= 7 else { continue }
             vectors[index] = try alignedDescriptor(source.transformed(by: transform))
