@@ -2,10 +2,10 @@ import CullCore
 import Foundation
 
 enum WorkspaceMode: String, CaseIterable, Identifiable {
-    case cull, compare, edit
+    case cull, compare, edit, people
     var id: String { rawValue }
     var title: String { rawValue.capitalized }
-    var symbol: String { switch self { case .cull: "checkmark.rectangle.stack"; case .compare: "rectangle.split.2x1"; case .edit: "slider.horizontal.3" } }
+    var symbol: String { switch self { case .cull: "checkmark.rectangle.stack"; case .compare: "rectangle.split.2x1"; case .edit: "slider.horizontal.3"; case .people: "person.2" } }
 }
 
 enum ZoomMode: String, CaseIterable, Identifiable {

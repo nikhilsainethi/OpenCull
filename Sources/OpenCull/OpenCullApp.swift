@@ -27,39 +27,39 @@ struct OpenCullApp: App {
             CommandGroup(after: .toolbar) {
                 Button(aperture.isPresented ? "Close Aperture Menu" : "Aperture Menu") { aperture.toggleAtPointer() }
                     .keyboardShortcut("k")
-                    .disabled(!aperture.isPresented && (aperture.isBlocked || model.isOpening || model.isImporting || model.isChoosingDestination))
+                    .disabled(!aperture.isPresented && (model.mode == .people || aperture.isBlocked || model.isOpening || model.isImporting || model.isChoosingDestination))
             }
             CommandGroup(replacing: .undoRedo) {
                 Button(EditingUndoRouter.textManager(NSApp.keyWindow?.firstResponder)?.undoMenuItemTitle ?? model.undoTitle) {
                     if let manager = EditingUndoRouter.textManager(NSApp.keyWindow?.firstResponder) { manager.undo() }
                     else { model.undo() }
-                }.keyboardShortcut("z").disabled(model.isChoosingDestination || model.isOpening)
+                }.keyboardShortcut("z").disabled(model.mode == .people || model.isChoosingDestination || model.isOpening)
                 Button(EditingUndoRouter.textManager(NSApp.keyWindow?.firstResponder, redo: true)?.redoMenuItemTitle ?? model.redoTitle) {
                     if let manager = EditingUndoRouter.textManager(NSApp.keyWindow?.firstResponder, redo: true) { manager.redo() }
                     else { model.redo() }
-                }.keyboardShortcut("z", modifiers: [.command, .shift]).disabled(model.isChoosingDestination || model.isOpening)
+                }.keyboardShortcut("z", modifiers: [.command, .shift]).disabled(model.mode == .people || model.isChoosingDestination || model.isOpening)
             }
             CommandGroup(after: .saveItem) {
                 Button("Save Workspace") { _ = model.flushPendingSaves() }.keyboardShortcut("s")
             }
             CommandMenu("Cull") {
-                Button("Pick   (P)") { model.setDecision(.pick) }.disabled(model.isChoosingDestination || model.isOpening)
-                Button("Reject   (X)") { model.setDecision(.reject) }.disabled(model.isChoosingDestination || model.isOpening)
-                Button("Clear Decision   (U)") { model.setDecision(.undecided) }.disabled(model.isChoosingDestination || model.isOpening)
+                Button("Pick   (P)") { model.setDecision(.pick) }.disabled(model.mode == .people || model.isChoosingDestination || model.isOpening)
+                Button("Reject   (X)") { model.setDecision(.reject) }.disabled(model.mode == .people || model.isChoosingDestination || model.isOpening)
+                Button("Clear Decision   (U)") { model.setDecision(.undecided) }.disabled(model.mode == .people || model.isChoosingDestination || model.isOpening)
                 Divider()
                 Button("Accept Suggestions") { model.acceptSuggestions() }
                     .keyboardShortcut("a", modifiers: [.command, .shift])
-                    .disabled(model.isChoosingDestination || model.isAnalyzing || model.isExporting || model.isOpening)
-                Button("Select All Visible") { EditingUndoRouter.selectAll(NSApp.keyWindow?.firstResponder, workspace: model.selectAllVisible) }.disabled(model.isChoosingDestination || model.isOpening)
-                Button("Compare Selected (N)") { model.mode = .compare; model.prepareComparison() }.disabled(model.isChoosingDestination || model.isOpening)
-                Button("Edit Selected (E)") { model.mode = .edit }.disabled(model.isChoosingDestination || model.isOpening)
+                    .disabled(model.mode == .people || model.isChoosingDestination || model.isAnalyzing || model.isExporting || model.isOpening)
+                Button("Select All Visible") { EditingUndoRouter.selectAll(NSApp.keyWindow?.firstResponder, workspace: model.selectAllVisible) }.disabled(model.mode == .people || model.isChoosingDestination || model.isOpening)
+                Button("Compare Selected (N)") { model.mode = .compare; model.prepareComparison() }.disabled(model.mode == .people || model.isChoosingDestination || model.isOpening)
+                Button("Edit Selected (E)") { model.mode = .edit }.disabled(model.mode == .people || model.isChoosingDestination || model.isOpening)
                 Divider()
                 Button("Write XMP Sidecars") { model.writeSidecars() }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
-                    .disabled(model.isChoosingDestination || model.isExporting || model.isAnalyzing || model.isOpening)
+                    .disabled(model.mode == .people || model.isChoosingDestination || model.isExporting || model.isAnalyzing || model.isOpening)
                 Button("Copy Picks to Folder…") { model.copyPicks() }
                     .keyboardShortcut("e", modifiers: [.command, .shift])
-                    .disabled(model.isChoosingDestination || model.isExporting || model.isOpening)
+                    .disabled(model.mode == .people || model.isChoosingDestination || model.isExporting || model.isOpening)
             }
         }
 

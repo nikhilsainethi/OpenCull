@@ -1,10 +1,10 @@
-# OpenCull 0.4
+# OpenCull 0.5
 
 **Native photo culling, comparison and nondestructive editing for macOS.** Open a
 shoot, review technical suggestions, compare frames at full resolution, develop
 selections and export finished copies. General-photography defaults are included.
 
-**[⬇ Download OpenCull 0.4.0 for macOS (.dmg)](https://github.com/nikhilsainethi/OpenCull/releases/download/v0.4.0/OpenCull-0.4.0-macOS.dmg)**
+**[⬇ Download OpenCull 0.5.0 for macOS (.dmg)](https://github.com/nikhilsainethi/OpenCull/releases/download/v0.5.0/OpenCull-0.5.0-macOS.dmg)**
 
 For Apple Silicon and Intel Macs running macOS 14 or later.
 
@@ -14,7 +14,7 @@ For Apple Silicon and Intel Macs running macOS 14 or later.
   explicit XMP synchronization updates sidecars with recoverable backups.
 - **Native:** SwiftUI/AppKit, ImageIO, Core Image, Vision and the system Photos
   picker. No app-specific model download or third-party runtime dependency.
-- **Open source:** MIT.
+- OpenCull is MIT licensed. The bundled SFace model carries its own Apache 2.0 license.
 
 OpenCull is independent of Aftershoot and does not claim identical models,
 features or accuracy. Its local preference model is a small ranking aid, not an
@@ -48,7 +48,7 @@ app plus an Applications link. Packaging never installs an app or publishes a re
 Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which tests, builds,
 verifies and publishes the DMG, ZIP and CLI as a GitHub Release. Previous generated outputs are preserved in `dist/.previous/`;
 unrelated `dist/` files are untouched. To change the numeric version, use
-`VERSION=0.4.1 ./scripts/build-app.sh` and `VERSION=0.4.1 ./scripts/verify-release.sh`.
+`VERSION=0.5.1 ./scripts/build-app.sh` and `VERSION=0.5.1 ./scripts/verify-release.sh`.
 For development, use `swift run OpenCull` or open `Package.swift` in Xcode.
 
 ## Import an album
@@ -146,9 +146,35 @@ Face correspondence uses positions within this burst and checks the color below
 each face to flag an unlikely match. Missing detections, uncertain gaze and
 ambiguous matches are shown for inspection. Crops use the original composition.
 For preview-only RAW files, the comparison labels the embedded preview or the
-companion photo it displays. The feature works offline and makes no face identity
-records. When you reopen a shoot from an
+companion photo it displays. Best available compares positions within a burst. When you reopen a shoot from an
 older version, OpenCull refreshes its analysis and retains your saved decisions.
+
+### People in a shoot
+
+Open **People** after opening an album. OpenCull groups solo and group photos
+under numbered people for that shoot. Matching runs on your Mac using the
+bundled SFace model. A new album starts its own person list. The same group photo
+can be Good for one person, Bad for another, and Needs review for a third.
+
+Inspect **Uncertain matches** to compare a face with a suggested person and
+confirm it, choose a different person, or start a new person. If detection misses
+someone, add that person to the photo manually. Ignore photos or detections you
+want to leave out. Each person's Good, Bad and Needs review collections reflect their own
+face and the frame's technical quality. You can change a decision or restore its
+automatic assessment. A sharp candid with a side glance can land in Needs review.
+Mark it Good if that expression suits the moment. Album-wide picks and rejects
+are independent.
+
+**Export Good photos…** creates a fresh delivery folder with a Finder folder
+for each person who has Good photos. Shared Good photos are copied to each
+applicable folder. RAW files, JPEGs, companions and existing sidecars are copied
+byte for byte. Subfolder names distinguish files from different cards. Bad,
+Needs review and unresolved identities stay in the app.
+
+Face descriptors and people assignments are stored in the album's local session
+under Application Support. The app does not share them across shoots or send
+them to a service. Small, occluded or poorly lit faces may require manual
+assignment. Lookalikes can require correction.
 
 ### Keyboard
 
@@ -345,7 +371,7 @@ xcrun stapler staple dist/OpenCull.app
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+OpenCull is distributed under the [MIT license](LICENSE). The SFace model is distributed under [Apache 2.0](Sources/CullCore/Resources/PersonRecognition/LICENSE). See its [attribution and conversion details](Sources/CullCore/Resources/PersonRecognition/NOTICE.txt).
 
 The CLI accepts `--intent general|posedPortrait|groupPortrait|candid|creative` and
 includes eye/attention descriptions and review reasons in `--json` output. Compare

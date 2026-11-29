@@ -29,8 +29,15 @@ public enum PhotoScanner {
                     traversalError = error; return false
                 }) else { throw ScanError.unreadable(root) }
             for case let url as URL in enumerator {
-                let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey])
+                let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
                 if values.isSymbolicLink == true { enumerator.skipDescendants(); continue }
+                if values.isDirectory == true {
+                    // Exporting into the source shoot must not feed the copies into its next cull.
+                    if fm.fileExists(atPath: url.appendingPathComponent(ShootPeopleExporter.markerName).path) {
+                        enumerator.skipDescendants()
+                    }
+                    continue
+                }
                 urls.append(url)
             }
             if let traversalError { throw traversalError }
