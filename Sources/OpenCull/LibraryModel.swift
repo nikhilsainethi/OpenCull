@@ -74,6 +74,15 @@ final class LibraryModel {
     var autoAdvance = true { didSet { defaults.set(autoAdvance, forKey: "autoAdvance") } }
     var usePreferences = false { didSet { defaults.set(usePreferences, forKey: "usePreferences"); reevaluate() } }
     var targetCount = 50
+    private(set) var shootPeople = ShootPeopleIndex()
+    private(set) var isIndexingPeople = false
+    private(set) var hasIndexedPeople = false
+    private(set) var peopleProgress = ""
+    private(set) var peopleRevision = 0
+    @ObservationIgnored private var peopleRequest = UUID()
+    @ObservationIgnored private var peopleCancellation: Progress?
+    @ObservationIgnored private var peopleDirty = false
+    @ObservationIgnored private let describeFaces: FaceDescriptorReader
     private(set) var isAnalyzing = false
     private(set) var analyzedCount = 0
     private(set) var isExporting = false
@@ -143,8 +152,10 @@ final class LibraryModel {
     init(appDataDirectory: URL? = nil, defaults: UserDefaults = .standard,
          analyze: @escaping @Sendable (URL, URL?) throws -> PhotoAnalysis = { try PhotoAnalyzer().analyze(url: $0, fallback: $1) },
          scan: @escaping @Sendable (URL, Bool) throws -> [PhotoItem] = { try PhotoScanner.scan(folder: $0, recursive: $1) },
+         describeFaces: @escaping FaceDescriptorReader = { try ShootFaceMatcher.descriptors(for: $0) },
          presentDestination: @escaping DestinationPanelPresenter = LibraryModel.presentDestinationPanel) {
         self.defaults = defaults
+        self.describeFaces = describeFaces
         analyzePhoto = analyze
         scanPhotos = scan
         self.presentDestination = presentDestination
@@ -386,6 +397,12 @@ final class LibraryModel {
         }
         analysisTask?.cancel()
         generation = UUID()
+        cancelPeopleIndex()
+        shootPeople = ShootPeopleIndex()
+        hasIndexedPeople = false
+        peopleDirty = false
+        peopleProgress = ""
+        peopleRevision &+= 1
         isAnalyzing = false
         folder = url; store = loaded.store; items = loaded.items
         importManifest = loaded.importManifest; provenanceByID = loaded.provenanceByID
@@ -572,8 +589,16 @@ final class LibraryModel {
         analyzedCount += 1
     }
     func retryAnalysis() {
-        guard !isAnalyzing else { return }
-        for i in items.indices where items[i].analysisError != nil { items[i].analysisError = nil }
+        guard !isAnalyzing, let store else { return }
+        cancelPeopleIndex()
+        hasIndexedPeople = false
+        for i in items.indices {
+            if items[i].analysis?.faceDetectionFailed == true {
+                analysisCache.removeValue(forKey: store.analysisKey(for: items[i]))
+                items[i].analysis = nil
+            }
+            if items[i].analysisError != nil { items[i].analysisError = nil }
+        }
         startAnalysis()
     }
     private func reevaluate() {
@@ -633,7 +658,10 @@ final class LibraryModel {
     private func optionsChanged() {
         defaults.set(try? JSONEncoder().encode(grouping), forKey: "grouping")
         defaults.set(try? JSONEncoder().encode(scoring), forKey: "scoring")
+        let refresh = hasIndexedPeople || isIndexingPeople
+        if refresh { cancelPeopleIndex(); hasIndexedPeople = false }
         reevaluate()
+        if refresh { refreshPeople() }
     }
     func resetOptions() { grouping = GroupingOptions(); scoring = ScoringOptions() }
 
@@ -840,6 +868,123 @@ final class LibraryModel {
         }
     }
 
+    // MARK: People in this shoot
+
+    private func cancelPeopleIndex() {
+        peopleCancellation?.cancel()
+        peopleCancellation = nil
+        peopleRequest = UUID()
+        isIndexingPeople = false
+    }
+
+    func retryOrRefreshPeople() {
+        guard !isAnalyzing, !isIndexingPeople, !isOpening, !isExporting, !isImporting, !isChoosingDestination else { return }
+        if items.contains(where: { $0.analysis == nil || $0.analysisError != nil || $0.analysis?.faceDetectionFailed == true }) {
+            retryAnalysis()
+        } else {
+            refreshPeople()
+        }
+    }
+
+    func refreshPeople() {
+        guard !isAnalyzing, !isOpening, !isIndexingPeople, !isExporting, !isImporting, !isChoosingDestination,
+              let store, flushPendingSaves() else { return }
+        let request = UUID(), cancellation = Progress(totalUnitCount: -1)
+        let snapshot = items, expected = fingerprints, options = scoring, extract = describeFaces
+        peopleRequest = request; peopleCancellation = cancellation
+        hasIndexedPeople = false; isIndexingPeople = true
+        peopleProgress = "Grouping people on this Mac…"
+        Task {
+            defer {
+                if peopleRequest == request { isIndexingPeople = false; peopleCancellation = nil }
+            }
+            do {
+                let built = try await PeopleIndexing.build(items: snapshot, fingerprints: expected, store: store,
+                    scoring: options, readFaces: extract, cancellation: cancellation) { done, total in
+                    Task { @MainActor in
+                        guard self.peopleRequest == request, self.isIndexingPeople else { return }
+                        self.peopleProgress = "Checking photo \(done) of \(total)…"
+                    }
+                }
+                guard peopleRequest == request else { return }
+                shootPeople = built.index
+                hasIndexedPeople = true
+                var notes = [snapshot.count == 1 ? "1 photo checked" : "\(snapshot.count) photos checked"]
+                if built.photosWithoutFaces > 0 { notes.append("\(built.photosWithoutFaces) without a detected face") }
+                if built.failed > 0 { notes.append("\(built.failed) could not be fully analyzed") }
+                peopleProgress = notes.joined(separator: " · ") + (built.firstFailure.map { "\n" + $0 } ?? "")
+                peopleDidChange()
+            } catch {
+                guard peopleRequest == request else { return }
+                peopleProgress = "People grouping could not finish. " + error.localizedDescription
+                alert = AlertMessage(title: "Could not group people", message: peopleProgress)
+            }
+        }
+    }
+
+    private func peopleDidChange() {
+        peopleRevision &+= 1
+        peopleDirty = true
+        scheduleSave()
+    }
+
+    private var canChangePeople: Bool {
+        hasIndexedPeople && !isIndexingPeople && !isOpening && !isExporting && !isImporting && !isChoosingDestination
+    }
+
+    func assignPerson(faceID: String, to personID: Int?) {
+        guard canChangePeople else { return }
+        if shootPeople.assign(faceID: faceID, to: personID) { peopleDidChange() }
+    }
+
+    func addMissingPerson(photoID: String, to personID: Int?) {
+        guard canChangePeople else { return }
+        if shootPeople.addMissingPerson(photoID: photoID, to: personID) { peopleDidChange() }
+    }
+
+    func setPersonBucket(_ bucket: PersonBucket?, faceID: String) {
+        guard canChangePeople else { return }
+        if shootPeople.setBucket(bucket, for: faceID) { peopleDidChange() }
+    }
+
+    func setPersonIgnored(_ ignored: Bool, faceID: String) {
+        guard canChangePeople else { return }
+        if shootPeople.setIgnored(ignored, for: faceID) { peopleDidChange() }
+    }
+
+    func exportPeoplePicks() {
+        guard canChangePeople, !shootPeople.goodPhotoIDsByPerson.isEmpty else { return }
+        let session = generation, revision = peopleRevision
+        Task {
+            guard let destination = await chooseDestination(message: "Export each person’s Good original files into Finder folders"),
+                  generation == session, revision == peopleRevision else { return }
+            do {
+                let folder = try await exportPeoplePicks(to: destination)
+                alert = AlertMessage(title: "People folders exported", message: folder.path)
+            } catch {
+                alert = AlertMessage(title: "People export could not finish", message: error.localizedDescription)
+            }
+        }
+    }
+
+    func exportPeoplePicks(to destination: URL) async throws -> URL {
+        guard canChangePeople, let store, let folder else { throw CocoaError(.userCancelled) }
+        let groups = try shootPeople.goodPhotoIDsByPerson.mapValues { ids in
+            try ids.map { id -> PhotoItem in
+                guard let item = item(withID: id) else { throw CocoaError(.fileNoSuchFile) }
+                return item
+            }
+        }
+        let expected = fingerprints
+        isExporting = true; exportProgress = "Copying each person’s Good originals…"
+        defer { isExporting = false; exportProgress = "" }
+        return try await Task.detached(priority: .userInitiated) {
+            try ShootPeopleExporter.export(groups, from: folder, to: destination, validate: {
+                expected[$0.id] == store.fingerprint(for: $0)
+            })
+        }.value
+    }
+
     // MARK: Durable state and preference adaptation
     private func recordExamples(for ids: [String]) {
         for id in ids {
@@ -896,6 +1041,10 @@ final class LibraryModel {
                 }
                 try store.saveDecisions(entries)
                 try io.write(WorkspaceDocument(records: persistedRecords), at: store.directory.appendingPathComponent("workspace.json"))
+                if peopleDirty {
+                    try io.write(shootPeople, at: store.directory.appendingPathComponent("people.json"))
+                    peopleDirty = false
+                }
                 retainedDecisions = entries; retainedRecords = persistedRecords
             }
             try io.write(GlobalWorkspaceDocument(recents: recentAlbums, styles: styles, examples: examples), at: io.globalURL)

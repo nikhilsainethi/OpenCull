@@ -2,7 +2,7 @@
 # Read-only app ZIP/DMG/CLI validation. Never launches or installs software.
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd -P)"
-EXPECTED_VERSION="${3:-${VERSION:-0.4.0}}"
+EXPECTED_VERSION="${3:-${VERSION:-0.5.0}}"
 ARCHIVE="${1:-$REPO/dist/OpenCull-${EXPECTED_VERSION}-macOS.zip}"
 CLI="${2:-$REPO/dist/opencull-cli}"
 DMG="${4:-$REPO/dist/OpenCull-${EXPECTED_VERSION}-macOS.dmg}"
@@ -31,6 +31,10 @@ APP="$VERIFY_STAGE/OpenCull.app"
 BINARY="$APP/Contents/MacOS/OpenCull"
 PLIST="$APP/Contents/Info.plist"
 test -x "$BINARY"
+RESOURCES="$APP/Contents/Resources/PersonRecognition"
+test -s "$RESOURCES/LICENSE"
+test -s "$RESOURCES/NOTICE.txt"
+test "$(shasum -a 256 "$RESOURCES/SFace.mlmodel" | awk '{print $1}')" = "4c579ee4cc32503b52297d4bad49bf73bc281282feed8b7dce42e9886556e164"
 plutil -lint "$PLIST"
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")" = "io.github.opencull.OpenCull"
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")" = "$EXPECTED_VERSION"
@@ -64,6 +68,9 @@ if [[ -f "$DMG" ]]; then
     codesign --verify --deep --strict "$DMG_APP"
     for ARCH in arm64 x86_64; do lipo "$DMG_APP/Contents/MacOS/OpenCull" -verify_arch "$ARCH"; done
     cmp "$DMG_APP/Contents/MacOS/OpenCull" "$BINARY"
+    for RESOURCE in SFace.mlmodel LICENSE NOTICE.txt; do
+        cmp "$DMG_APP/Contents/Resources/PersonRecognition/$RESOURCE" "$RESOURCES/$RESOURCE"
+    done
     hdiutil detach -quiet "$MOUNT" || hdiutil detach -quiet -force "$MOUNT"
     trap 'rm -rf "$VERIFY_STAGE"' EXIT
     echo "Verified disk image: Applications link, same signed universal app as the ZIP."

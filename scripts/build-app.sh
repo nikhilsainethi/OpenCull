@@ -2,9 +2,9 @@
 # Build and verify outside synced Documents directories. Preserve prior outputs.
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd -P)"
-RELEASE_VERSION="${VERSION:-0.4.0}"
+RELEASE_VERSION="${VERSION:-0.5.0}"
 if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "VERSION must have three numeric components (for example 0.4.0)." >&2
+    echo "VERSION must have three numeric components (for example 0.5.0)." >&2
     exit 2
 fi
 SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
@@ -28,6 +28,7 @@ swift build --package-path "$REPO" --scratch-path "$STAGE/build" -c release "${A
 swift build --package-path "$REPO" --scratch-path "$STAGE/build" -c release "${ARCHS[@]}" --product opencull-cli
 BIN="$(swift build --package-path "$REPO" --scratch-path "$STAGE/build" -c release "${ARCHS[@]}" --show-bin-path)"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+ditto --norsrc --noextattr "$REPO/Sources/CullCore/Resources/PersonRecognition" "$APP/Contents/Resources/PersonRecognition"
 cp -X "$BIN/OpenCull" "$APP/Contents/MacOS/OpenCull"
 cp -X "$BIN/opencull-cli" "$CLI"
 cat > "$APP/Contents/Info.plist" <<PLIST

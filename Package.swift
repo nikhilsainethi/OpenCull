@@ -11,7 +11,7 @@ let package = Package(
     ],
     targets: [
         // All analysis, grouping, scoring and export logic. No UI, fully testable.
-        .target(name: "CullCore"),
+        .target(name: "CullCore", resources: [.copy("Resources/PersonRecognition")]),
         // The SwiftUI macOS app.
         .executableTarget(name: "OpenCull", dependencies: ["CullCore"]),
         // Command-line tool: analyze a folder and print the results.

@@ -174,6 +174,8 @@ public struct PhotoAnalysis: Codable, Sendable, Equatable {
         version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
     }
 
+    public var faceDetectionFailed: Bool { analysisWarnings.contains { $0.hasPrefix(PhotoAnalyzer.faceDetectionFailurePrefix) } }
+
     public var significantFaces: [FaceInfo] { faces.filter(\.isSignificant) }
 }
 

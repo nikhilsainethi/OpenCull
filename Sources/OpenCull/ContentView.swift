@@ -20,7 +20,9 @@ struct ContentView: View {
         @Bindable var model = model
         VStack(spacing: 0) {
             if model.folder == nil { welcome }
-            else {
+            else if model.mode == .people {
+                ShootPeopleView().id(model.folder)
+            } else {
                 albumBar
                 Divider()
                 HSplitView {
@@ -109,17 +111,21 @@ struct ContentView: View {
             }
             ToolbarItem(placement: .principal) {
                 Picker("Workspace", selection: $model.mode) {
-                    ForEach(WorkspaceMode.allCases) { mode in Label(mode.title, systemImage: mode.symbol).tag(mode) }
-                }.pickerStyle(.segmented).frame(width: 310).disabled(model.folder == nil)
+                    ForEach(WorkspaceMode.allCases) { mode in Text(mode.title).tag(mode) }
+                }.pickerStyle(.segmented).frame(width: 390).disabled(model.folder == nil)
             }
             ToolbarItem {
-                Button { model.acceptSuggestions() } label: { Label("Accept", systemImage: "wand.and.stars") }
-                    .disabled(model.isChoosingDestination || model.folder == nil || model.isAnalyzing || model.isExporting || model.isOpening)
-                    .help("Apply completed suggestions; uncertain photos stay undecided. Undo is available.")
+                if model.mode != .people {
+                    Button { model.acceptSuggestions() } label: { Label("Accept", systemImage: "wand.and.stars") }
+                        .disabled(model.isChoosingDestination || model.folder == nil || model.isAnalyzing || model.isExporting || model.isOpening)
+                        .help("Apply completed suggestions; uncertain photos stay undecided. Undo is available.")
+                }
             }
             ToolbarItem(placement: .primaryAction) {
-                Button { exportSheet = true } label: { Label("Export…", systemImage: "square.and.arrow.up") }
-                    .disabled(model.isChoosingDestination || model.folder == nil || model.isExporting || model.isImporting || model.isOpening)
+                if model.mode != .people {
+                    Button { exportSheet = true } label: { Label("Export…", systemImage: "square.and.arrow.up") }
+                        .disabled(model.isChoosingDestination || model.folder == nil || model.isExporting || model.isImporting || model.isOpening)
+                }
             }
         }
         .sheet(isPresented: $importSheet) { ImportSourcesView(photoSelection: $photoSelection) }
@@ -190,7 +196,7 @@ struct ContentView: View {
     // MARK: - Aperture menu
 
     private var canOpenAperture: Bool {
-        !aperture.isBlocked && !model.isOpening && !model.isImporting && !model.isChoosingDestination
+        model.mode != .people && !aperture.isBlocked && !model.isOpening && !model.isImporting && !model.isChoosingDestination
     }
 
     private func handleApertureKey(_ event: NSEvent) -> Bool {
@@ -336,6 +342,7 @@ struct ContentView: View {
     private func handleKey(_ event: NSEvent) -> Bool {
         guard burstReview == nil else { return false }
         if handleApertureKey(event) { return true }
+        guard model.mode != .people else { return false }
         guard event.type == .keyDown else { return false }
         guard model.folder != nil, !model.isImporting, !model.isOpening, !model.isChoosingDestination, let reviewWindow = model.window, event.window === reviewWindow else { return false }
         if ReviewKeyboardNavigation.handleSelectAll(event, responder: event.window?.firstResponder, workspace: model.selectAllVisible) { return true }
@@ -377,7 +384,7 @@ enum ReviewKeyboardNavigation {
         return true
     }
     static func allows(_ responder: NSResponder?, mode: WorkspaceMode) -> Bool {
-        guard !(responder is NSText), !(responder is NSControl) else { return false }
+        guard mode != .people, !(responder is NSText), !(responder is NSControl) else { return false }
         return mode != .edit || responder is ReviewKeyboardResponder
     }
 }

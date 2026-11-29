@@ -1,0 +1,10 @@
+OpenCV Zoo SFace face recognition model
+
+SFace by Yaoyao Zhong. ONNX conversion by Chengrui Wang. OpenCull converted the published ONNX network to Core ML and stored its weights at FP16 precision. The Core ML conversion retains the original RGB preprocessing, MobileFaceNet layers and 128-component output. The weights have not been retrained.
+
+Upstream model and license
+https://github.com/opencv/opencv_zoo/tree/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface
+
+Original file: face_recognition_sface_2021dec.onnx
+Original SHA-256: 0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79
+Imported and converted under the Apache License, Version 2.0, included in LICENSE.

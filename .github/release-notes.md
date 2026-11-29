@@ -1,9 +1,11 @@
-## Best available for group portraits
+## Per-person culling
 
-Select **Posed group** and open **Best available** on a burst. Compare the two
-leading frames, read why one edged ahead, and inspect the relevant faces side
-by side. Pick either frame. Close calls remain available for manual review.
-All analysis and image display run on your Mac.
+Open **People** to group this shoot into Person 1, Person 2 and subsequent
+collections. Review uncertain identities and sort each person's photos into Good,
+Bad or Needs review. Group photos can appear in several collections with
+independent decisions. Choose **Export Good photos…** to deliver each person's
+RAW or JPEG files in their own folder. Recognition runs entirely on the Mac with
+a bundled model.
 
 ## Install
 
