@@ -123,4 +123,24 @@ final class RepeatedShootPeopleTests: XCTestCase {
         XCTAssertEqual(value.pending.map(\.photoID), [input[2].0.id])
         XCTAssertEqual(value.pending.first?.candidatePersonIDs, [1])
     }
+
+    func testReturningUnassignedFaceCannotSeedADuplicatePersonOnUpgrade() {
+        let known = shot("A", [0])
+        let previous = shot("B", [90])
+        var value = ShootPeopleIndex()
+        refresh(&value, [known, (previous.0, [:])])
+        var partial = value
+        refresh(&partial, [previous])
+        XCTAssertTrue(partial.personIDs.isEmpty, "A temporarily hidden person still establishes the original shoot.")
+        XCTAssertEqual(partial.pending.map(\.photoID), [previous.0.id])
+        var emptyGallery = ShootPeopleIndex()
+        refresh(&emptyGallery, [(previous.0, [:])])
+        refresh(&emptyGallery, [previous])
+        XCTAssertEqual(emptyGallery.personIDs, [1], "A shoot with no previous person can start after extraction recovers.")
+        refresh(&value, [known, previous])
+        XCTAssertEqual(value.personIDs, [1])
+        XCTAssertEqual(value.pending.map(\.photoID), [previous.0.id])
+        refresh(&value, [known, previous, shot("C", [90])])
+        XCTAssertEqual(value.personIDs, [1, 2], "A fresh, distinct appearance can still seed a new person.")
+    }
 }

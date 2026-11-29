@@ -94,6 +94,7 @@ public struct ShootPeopleIndex: Codable, Equatable, Sendable {
         var seen = Set<String>()
         var gallery = Gallery()
         var previouslyQueued = Set<String>()
+        var previouslyUnassigned = Set<String>()
         for item in items.sorted(by: { $0.id < $1.id }) where seen.insert(item.id).inserted {
             if isCancelled() { return false }
             guard let fingerprint = fingerprints[item.id], !fingerprint.isEmpty else { continue }
@@ -101,8 +102,18 @@ public struct ShootPeopleIndex: Codable, Equatable, Sendable {
             guard let a = item.analysis, item.analysisError == nil, a.pixelWidth > 0, a.pixelHeight > 0,
                   !a.analysisWarnings.contains(where: { $0.hasPrefix(PhotoAnalyzer.faceDetectionFailurePrefix) })
             else { continue }
-            var rows = Self.rows(item: item, analysis: a, previous: photos[item.id]?.rows ?? [],
-                                 fingerprint: fingerprint, options: options, isCancelled: isCancelled)
+            let prior = photos[item.id]?.rows ?? []
+            if nextPersonID > 1 {
+                // The shoot has established people, including any outside the
+                // current selection. A new analysis of an old unresolved face
+                // can justify a match, but a low score alone cannot seed a
+                // duplicate folder on refresh.
+                for row in prior where row.personID == nil && !row.isIgnored && row.faceIndex >= 0 {
+                    previouslyUnassigned.insert(row.id)
+                }
+            }
+            var rows = Self.rows(item: item, analysis: a, previous: prior, fingerprint: fingerprint,
+                                 options: options, isCancelled: isCancelled)
             let supplemental = reviewOnly[item.id] ?? []
             for i in rows.indices where rows[i].personID == nil && supplemental.contains(rows[i].faceIndex) {
                 rows[i].requiresIdentityConfirmation = true
@@ -123,7 +134,8 @@ public struct ShootPeopleIndex: Codable, Equatable, Sendable {
         for id in active {
             if isCancelled() { return false }
             guard var photo = photos[id] else { continue }
-            resolve(&photo.rows, evidence: descriptors[id] ?? [:], gallery: &gallery, isCancelled: isCancelled)
+            resolve(&photo.rows, evidence: descriptors[id] ?? [:], gallery: &gallery,
+                    previouslyUnassigned: previouslyUnassigned, isCancelled: isCancelled)
             faces.append(contentsOf: photo.rows)
             photos[id] = photo
         }
@@ -274,7 +286,7 @@ public struct ShootPeopleIndex: Codable, Equatable, Sendable {
     }
 
     private mutating func resolve(_ rows: inout [ShootPersonFace], evidence: [Int: [Float]], gallery: inout Gallery,
-                                  isCancelled: () -> Bool) {
+                                  previouslyUnassigned: Set<String>, isCancelled: () -> Bool) {
         var occupied = Set(rows.compactMap(\.personID))
         var proposals = [Int: Proposal]()
         var claims = [Int: Int]()
@@ -297,7 +309,8 @@ public struct ShootPeopleIndex: Codable, Equatable, Sendable {
                 rows[i].personID = person
                 rows[i].identitySource = .matched
                 occupied.insert(person)
-            } else if proposal.distinct, nextPersonID < Int.max - 1, let vector = evidence[rows[i].faceIndex] {
+            } else if proposal.distinct, !previouslyUnassigned.contains(rows[i].id),
+                      nextPersonID < Int.max - 1, let vector = evidence[rows[i].faceIndex] {
                 rows[i].personID = nextPersonID
                 rows[i].identitySource = .seed
                 gallery.add(vector, person: nextPersonID, manual: false)
