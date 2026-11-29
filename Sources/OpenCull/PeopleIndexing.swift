@@ -3,6 +3,8 @@ import Foundation
 
 typealias FaceDescriptorReader = @Sendable (PhotoItem) throws -> [Int: [Float]]
 
+typealias FaceEvidenceReader = @Sendable (PhotoItem) throws -> ShootFaceEvidence
+
 struct PeopleIndexingResult: Sendable {
     let index: ShootPeopleIndex
     let photosWithoutFaces: Int
@@ -18,10 +20,11 @@ enum PeopleIndexing {
         let fingerprint: String
         let boxes: [CGRect]
         let descriptors: [Int: [Float]]
+        let reviewOnly: Set<Int>
     }
 
     static func build(items: [PhotoItem], fingerprints: [String: String], store: SessionStore,
-                      scoring: ScoringOptions, readFaces: @escaping FaceDescriptorReader,
+                      scoring: ScoringOptions, readFaces: @escaping FaceEvidenceReader,
                       cancellation: Progress, progress: @escaping @Sendable (Int, Int) -> Void) async throws -> PeopleIndexingResult {
         try await withCheckedThrowingContinuation { continuation in
             worker.async {
@@ -34,7 +37,7 @@ enum PeopleIndexing {
     }
 
     private static func index(items: [PhotoItem], fingerprints: [String: String], store: SessionStore,
-                              scoring: ScoringOptions, readFaces: FaceDescriptorReader, cancellation: Progress,
+                              scoring: ScoringOptions, readFaces: FaceEvidenceReader, cancellation: Progress,
                               progress: (Int, Int) -> Void) throws -> PeopleIndexingResult {
         let fm = FileManager.default
         let savedURL = store.directory.appendingPathComponent("people.json")
@@ -50,9 +53,10 @@ enum PeopleIndexing {
                 ])
             }
         }
-        let cacheURL = store.directory.appendingPathComponent("people-descriptors-v1-analysis-\(PhotoAnalysis.currentVersion).plist")
+        let cacheURL = store.directory.appendingPathComponent("people-descriptors-v2-analysis-\(PhotoAnalysis.currentVersion).plist")
         var cache = (try? PropertyListDecoder().decode([String:Record].self, from: Data(contentsOf: cacheURL))) ?? [:]
         var verified = items, checked = fingerprints, evidence: [String:[Int:[Float]]] = [:]
+        var reviewOnly: [String: Set<Int>] = [:]
         var failed = 0, noFaces = 0, changedCache = false, firstFailure: String?
         for i in verified.indices {
             if cancellation.isCancelled { throw CancellationError() }
@@ -83,18 +87,21 @@ enum PeopleIndexing {
             let key = store.key(for: item.url)
             if let entry = cache[key], entry.fingerprint == actual, entry.boxes == boxes {
                 evidence[item.id] = entry.descriptors
+                reviewOnly[item.id] = entry.reviewOnly
                 continue
             }
             do {
-                let descriptors = try autoreleasepool { try readFaces(item) }
+                let measured = try autoreleasepool { try readFaces(item) }
                 guard actual == store.fingerprint(for: item) else {
                     verified[i].analysis = nil
                     verified[i].analysisError = "Source changed during grouping. Reopen the album."
                     checked[item.id] = store.fingerprint(for: item)
                     throw CocoaError(.fileReadUnknown)
                 }
-                evidence[item.id] = descriptors
-                cache[key] = Record(fingerprint: actual, boxes: boxes, descriptors: descriptors)
+                evidence[item.id] = measured.descriptors
+                reviewOnly[item.id] = measured.reviewOnly
+                cache[key] = Record(fingerprint: actual, boxes: boxes, descriptors: measured.descriptors,
+                                    reviewOnly: measured.reviewOnly)
                 changedCache = true
             } catch {
                 failed += 1
@@ -102,7 +109,7 @@ enum PeopleIndexing {
             }
         }
         if cancellation.isCancelled { throw CancellationError() }
-        result.reconcile(items: verified, fingerprints: checked, descriptors: evidence, options: scoring,
+        result.reconcile(items: verified, fingerprints: checked, descriptors: evidence, reviewOnly: reviewOnly, options: scoring,
                          isCancelled: { cancellation.isCancelled })
         if cancellation.isCancelled { throw CancellationError() }
         if changedCache {

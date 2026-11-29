@@ -38,6 +38,7 @@ public enum CameraAttention: String, Codable, Sendable {
 /// Descriptions of local geometric evidence, not biometric identity or calibrated gaze.
 public struct FaceAssessment: Sendable, Equatable {
     public var eyeState: EyeState
+    public var bothEyesMeasuredOpen: Bool
     public var cameraAttention: CameraAttention
     public var headTurned: Bool
     public var eyeDescription: String
@@ -77,15 +78,16 @@ public enum PeopleAssessment {
     public static func assess(_ face: FaceInfo, intent: ShootingIntent = .general,
                               eyesClosedThreshold: Float = 0.16) -> FaceAssessment {
         let threshold = validRatio(eyesClosedThreshold) ?? 0.16
-        // Landmark ratios close to a user threshold cannot support a confident blink
-        // rejection. Keep a narrow dead band rather than amplifying measurement noise.
-        let closedLimit = max(0, threshold - 0.025)
+        // A partly narrowed eyelid can be a squint, especially when seen at an angle.
+        // Only call closure well below the open threshold. Both eyes must meet it.
+        let closedLimit = min(max(0, threshold - 0.025), threshold * 0.6)
         let yaw = validAngle(face.yaw), pitch = validAngle(face.pitch)
         let headTurned = (yaw.map { abs($0) > 0.3 } ?? false) || (pitch.map { abs($0) > 0.3 } ?? false)
         let frontal = yaw.map { abs($0) <= 0.3 } == true && pitch.map { abs($0) <= 0.3 } == true
         let poseUnreliable = (face.yaw != nil && yaw == nil) || (face.pitch != nil && pitch == nil)
         let left = supported(face.leftEyeOpenness, confidence: face.leftEyeConfidence)
         let right = supported(face.rightEyeOpenness, confidence: face.rightEyeConfidence)
+        let bothOpen = left.map { $0 >= threshold } == true && right.map { $0 >= threshold } == true
         let hasIndividualEvidence = face.leftEyeOpenness != nil || face.rightEyeOpenness != nil
             || face.leftEyeConfidence != nil || face.rightEyeConfidence != nil
 
@@ -95,7 +97,7 @@ public enum PeopleAssessment {
                 if left < closedLimit && right < closedLimit { eyes = .closed }
                 else if (left < closedLimit && right >= threshold) || (right < closedLimit && left >= threshold) { eyes = .oneEyeClosed }
                 else if left >= threshold && right >= threshold { eyes = .open }
-            } else if (left.map { $0 >= threshold } == true && right.map { $0 >= threshold } == true)
+            } else if bothOpen
                         || (headTurned && (left.map { $0 >= threshold } == true || right.map { $0 >= threshold } == true)) {
                 // A supported open visible eye in a profile is not a blink. We make
                 // no claim about the occluded eye and still leave gaze unknown.
@@ -123,7 +125,7 @@ public enum PeopleAssessment {
 
         let eyeDescription: String
         switch eyes {
-        case .open: eyeDescription = headTurned ? "Visible eye appears open; hidden eye state unknown" : "Eyes appear open"
+        case .open: eyeDescription = headTurned && !bothOpen ? "Visible eye appears open; hidden eye state unknown" : "Eyes appear open"
         case .closed: eyeDescription = "Both eyes appear closed"
         case .oneEyeClosed: eyeDescription = "One eye may be closed / wink"
         case .unknown: eyeDescription = "Eye state unknown"
@@ -148,7 +150,7 @@ public enum PeopleAssessment {
                 }
             }
         }
-        return FaceAssessment(eyeState: eyes, cameraAttention: attention, headTurned: headTurned,
+        return FaceAssessment(eyeState: eyes, bothEyesMeasuredOpen: eyes == .open && bothOpen, cameraAttention: attention, headTurned: headTurned,
             eyeDescription: eyeDescription, attentionDescription: attentionDescription,
             headPoseDescription: poseDescription,
             eyeConfidenceDescription: eyes == .unknown ? "Insufficient reliable eye evidence" : hasIndividualEvidence ? "Supported landmark estimate; verify at 100%" : "Legacy aggregate eye estimate",
@@ -163,15 +165,16 @@ public enum PeopleAssessment {
     public static func reviewMessages(for analysis: PhotoAnalysis, options: ScoringOptions = ScoringOptions()) -> [String] {
         var messages: [String] = []
         for (index, face) in analysis.faces.enumerated() {
-            if face.isSignificant {
+            if face.recoveredAtHigherResolution == true {
+                messages.append("Face \(index + 1): Detected only at larger preview sizes. Inspect this face manually.")
+            } else if face.crossesFrameEdge, face.visibleBoundingBox != nil, options.shootingIntent.requiresCameraAttention {
+                messages.append("Face \(index + 1): Part of this face is outside the frame edge. Inspect its expression manually.")
+            } else if face.isSignificant {
                 messages += assess(face, intent: options.shootingIntent, eyesClosedThreshold: options.eyesClosedThreshold)
                     .reviewMessages.map { "Face \(index + 1): \($0)" }
-            } else if options.shootingIntent == .groupPortrait {
-                let b = face.boundingBox
-                if b.width.isFinite && b.height.isFinite && b.minX.isFinite && b.minY.isFinite
-                    && b.width >= 0.025 && b.height >= 0.025 && b.minX >= 0 && b.minY >= 0 && b.maxX <= 1.0001 && b.maxY <= 1.0001 {
-                    messages.append("Face \(index + 1): Too small to assess eyes or camera attention reliably; review if part of the posed group.")
-                }
+            } else if options.shootingIntent == .groupPortrait,
+                      let box = face.visibleBoundingBox, box.width >= 0.025, box.height >= 0.025 {
+                messages.append("Face \(index + 1): Too small to assess eyes or camera attention reliably; review if part of the posed group.")
             }
         }
         if analysis.significantFaces.isEmpty && options.shootingIntent.requiresCameraAttention {

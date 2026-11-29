@@ -67,6 +67,31 @@ final class PeopleWorkflowTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: delivery.appendingPathComponent("Person \(first)/B.jpg")), Data("B.jpg".utf8))
     }
 
+    @MainActor func testCachedProfileEvidenceStillRequiresManualIdentityConfirmation() async throws {
+        let (model, shoot, state, _) = try await fixture()
+        let items = model.items
+        let store = SessionStore(folder: shoot, baseDirectory: state.appendingPathComponent("Sessions"))
+        let fingerprints = Dictionary(uniqueKeysWithValues: items.map { ($0.id, store.fingerprint(for: $0)) })
+        let a = featureA, b = featureB
+        let extract: FaceEvidenceReader = { item in
+            item.fileName == "A.jpg"
+                ? ShootFaceEvidence(descriptors: [0: a, 1: b])
+                : ShootFaceEvidence(descriptors: [0: a], reviewOnly: [0])
+        }
+        let useCache: FaceEvidenceReader = { _ in
+            XCTFail("The saved descriptors should be reused.")
+            throw CocoaError(.fileReadUnknown)
+        }
+        for reader in [extract, useCache] {
+            let result = try await PeopleIndexing.build(items: items, fingerprints: fingerprints, store: store,
+                scoring: .init(), readFaces: reader, cancellation: Progress(totalUnitCount: -1)) { _, _ in }
+            let turned = try XCTUnwrap(result.index.faces.first { $0.photoID.hasSuffix("/B.jpg") })
+            XCTAssertNil(turned.personID)
+            XCTAssertEqual(turned.candidatePersonIDs, [1])
+            XCTAssertEqual(result.failed, 0)
+        }
+    }
+
     @MainActor func testReorderedDetectionsRecomputeDescriptorsAndPreserveChoicesOnTheSameFace() async throws {
         let (model, shoot, state, _) = try await fixture()
         try await build(model)

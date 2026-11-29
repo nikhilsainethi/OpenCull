@@ -1,17 +1,15 @@
-## Per-person culling
+## People and culling improvements
 
-Open **People** to group this shoot into Person 1, Person 2 and subsequent
-collections. Review uncertain identities and sort each person's photos into Good,
-Bad or Needs review. Group photos can appear in several collections with
-independent decisions. Choose **Export Good photos…** to deliver each person's
-RAW or JPEG files in their own folder. Recognition runs entirely on the Mac with
-a bundled model.
+- Open **People → Repeated faces to confirm** to inspect recurring unassigned faces together. Confirm the set as an existing or new person, or correct an individual face.
+- Faces that cross the frame edge stay visible in People and in Best available comparisons. You can inspect the visible part before filing the photo.
+- Paired RAW and JPEG photos use the camera JPEG for culling when it can be read. RAW editing and original-file delivery continue to use the source files.
+- General and candid settings can keep an open-eyed subject looking away. Posed portraits still check camera attention.
 
 ## Install
 
 1. Download **OpenCull-…-macOS.dmg** below. It is one universal app for Apple Silicon and Intel Macs running macOS 14 Sonoma or newer.
 2. Open the DMG and drag **OpenCull** onto **Applications**.
-3. The first time you open it: OpenCull is free and not notarized by Apple, so macOS blocks a normal double-click.
+3. The release uses ad-hoc signing. If macOS blocks the first launch, use one of these options.
    - Open **System Settings → Privacy & Security**, scroll down and click **Open Anyway** next to OpenCull, or
    - on macOS 14, Control-click OpenCull in Applications and choose **Open**.
 

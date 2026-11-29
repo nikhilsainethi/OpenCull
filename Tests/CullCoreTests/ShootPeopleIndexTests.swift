@@ -69,11 +69,11 @@ final class ShootPeopleIndexTests: XCTestCase {
         XCTAssertTrue(value.pending.allSatisfy { $0.candidatePersonIDs == [1] })
     }
 
-    func testUncertainGazeBorderlineSoftnessAndMissingMeasurementsBelongInReview() {
+    func testGeneralAllowsSideGlancesAndUnmeasuredGazeButStillChecksFocus() {
         let group = shot("A", [face(0.03,pupils: 0.90), face(0.22,pupils: nil),
             face(0.42,focus: 63), face(0.59,focus:nil), face(0.80,focus:10)])
         let value = index([group], [group.id:[0:a,1:b,2:a,3:b,4:a]])
-        XCTAssertEqual(value.faces.map(\.bucket), [.review,.review,.review,.review,.bad])
+        XCTAssertEqual(value.faces.map(\.bucket), [.good,.good,.review,.review,.bad])
         XCTAssertTrue(value.faces.allSatisfy { !$0.reason.isEmpty })
     }
 

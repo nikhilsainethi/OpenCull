@@ -72,7 +72,8 @@ public enum BurstRecommender {
     private struct Face {
         let index: Int
         let observation: FaceInfo
-        var box: CGRect { observation.boundingBox }
+        let box: CGRect
+        var sharpness: Float? { observation.crossesFrameEdge || observation.recoveredAtHigherResolution == true ? nil : observation.sharpness }
         let eyes: EyeState
         let attention: CameraAttention
     }
@@ -97,15 +98,16 @@ public enum BurstRecommender {
             blurThreshold = options.blurAbsoluteThreshold
             exposureProblem = options.rejectExposureProblems && (issues.contains(.overexposed) || issues.contains(.underexposed))
             faces = a.faces.enumerated().compactMap { index, face in
-                let b = face.boundingBox
-                // Include small group members in coverage but leave their eyes unknown.
-                guard b.origin.x.isFinite, b.origin.y.isFinite, b.width.isFinite, b.height.isFinite,
-                      b.width >= 0.025, b.height >= 0.025, b.minX >= 0, b.minY >= 0,
-                      b.maxX <= 1.0001, b.maxY <= 1.0001 else { return nil }
+                // Keep a visible group position even when the frame cuts off
+                // the measurements needed to assess expression and sharpness.
+                guard let box = face.visibleBoundingBox, box.width >= 0.025, box.height >= 0.025 else { return nil }
+                if face.crossesFrameEdge || face.recoveredAtHigherResolution == true {
+                    return Face(index: index, observation: face, box: box, eyes: .unknown, attention: .unknown)
+                }
                 let evidence = PeopleAssessment.assess(face, intent: .groupPortrait, eyesClosedThreshold: options.eyesClosedThreshold)
                 // A visible profile eye or a legacy aggregate cannot establish both eyes' state.
                 let bilateral = !evidence.headTurned && face.leftEyeOpenness != nil && face.rightEyeOpenness != nil
-                return Face(index: index, observation: face, eyes: bilateral ? evidence.eyeState : .unknown,
+                return Face(index: index, observation: face, box: box, eyes: bilateral ? evidence.eyeState : .unknown,
                             attention: evidence.cameraAttention)
             }
             guard !faces.isEmpty else { return nil }
@@ -160,7 +162,7 @@ public enum BurstRecommender {
                 // key-face focus whenever it differs from that automatic minimum.
                 func weakest(_ faces: [Face]) -> Float? {
                     faces.compactMap { face in
-                        guard face.observation.isSignificant, let value = face.observation.sharpness,
+                        guard face.observation.isSignificant, let value = face.sharpness,
                               value.isFinite, value >= 0 else { return nil }
                         return value
                     }.min()
@@ -292,7 +294,7 @@ public enum BurstRecommender {
                 if l.eyes == .open && r.eyes != .open { return 3 }
                 if l.eyes != .closed && r.eyes == .closed { return 3 }
             case .sharpness, .focusFloor:
-                if let sharp = l.observation.sharpness, let soft = r.observation.sharpness,
+                if let sharp = l.sharpness, let soft = r.sharpness,
                    sharp.isFinite, soft.isFinite, soft >= 0, sharp > soft, soft == runner.frame.focus { return 4 }
             case .toward, .away:
                 if l.attention == .towardCamera && r.attention != .towardCamera { return 4 }

@@ -43,7 +43,8 @@ public enum Issue: String, Codable, Sendable, CaseIterable, Comparable {
 
 /// Facts about one detected face.
 public struct FaceInfo: Codable, Sendable, Equatable {
-    /// Normalized bounding box (0...1), origin at the TOP-left of the image.
+    /// Vision's normalized detection, with its origin at the top left. A partially
+    /// visible face may extend past the image. Use visibleBoundingBox for crops.
     public var boundingBox: CGRect
     /// Apple Vision face capture quality (0...1). Only meaningful when compared between
     /// shots of the same person.
@@ -70,12 +71,15 @@ public struct FaceInfo: Codable, Sendable, Equatable {
     public var leftPupilPosition: CGPoint?
     public var rightPupilPosition: CGPoint?
     public var surroundingColor: BurstFaceContext?
+    public var exposure: GrayImage.Exposure?
+    /// Corroborated only on higher resolution passes after the ordinary detector returned no faces.
+    public var recoveredAtHigherResolution: Bool?
 
     public init(boundingBox: CGRect, captureQuality: Float? = nil, eyeOpenness: Float? = nil, sharpness: Float? = nil,
                 leftEyeOpenness: Float? = nil, rightEyeOpenness: Float? = nil,
                 leftEyeConfidence: Float? = nil, rightEyeConfidence: Float? = nil,
                 yaw: Float? = nil, pitch: Float? = nil, roll: Float? = nil,
-                leftPupilPosition: CGPoint? = nil, rightPupilPosition: CGPoint? = nil, surroundingColor: BurstFaceContext? = nil) {
+                leftPupilPosition: CGPoint? = nil, rightPupilPosition: CGPoint? = nil, surroundingColor: BurstFaceContext? = nil, exposure: GrayImage.Exposure? = nil) {
         self.boundingBox = boundingBox
         self.captureQuality = captureQuality
         self.eyeOpenness = eyeOpenness ?? [leftEyeOpenness, rightEyeOpenness].compactMap { $0 }.filter { $0.isFinite && (0...1).contains($0) }.max()
@@ -90,11 +94,31 @@ public struct FaceInfo: Codable, Sendable, Equatable {
         self.leftPupilPosition = leftPupilPosition
         self.rightPupilPosition = rightPupilPosition
         self.surroundingColor = surroundingColor
+        self.exposure = exposure
     }
 
     /// Faces smaller than this (as a fraction of image width) are too small for reliable
     /// eye and sharpness measurements, so they are ignored for those checks.
     public static let minimumSignificantWidth: CGFloat = 0.05
+
+    /// Keep the original rectangle for landmark/quality provenance and expose only
+    /// real pixels for display and recognition. Reject malformed or invisible boxes.
+    public var visibleBoundingBox: CGRect? {
+        let b = boundingBox
+        guard !b.isInfinite, b.origin.x.isFinite, b.origin.y.isFinite,
+              b.size.width.isFinite, b.size.height.isFinite, b.size.width > 0, b.size.height > 0,
+              b.maxX.isFinite, b.maxY.isFinite else { return nil }
+        let frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+        if frame.contains(b) { return b }
+        let clipped = b.intersection(frame)
+        return clipped.isNull || clipped.isEmpty ? nil : clipped
+    }
+
+    var crossesFrameEdge: Bool {
+        let b = boundingBox
+        // Tolerate Vision's normalized-coordinate rounding at the boundary.
+        return b.minX < -0.0001 || b.minY < -0.0001 || b.maxX > 1.0001 || b.maxY > 1.0001
+    }
 
     public var isSignificant: Bool {
         let b = boundingBox
@@ -107,9 +131,13 @@ public struct FaceInfo: Codable, Sendable, Equatable {
 /// Everything measured about one photo. Expensive to compute, so it is cached.
 public struct PhotoAnalysis: Codable, Sendable, Equatable {
     /// Bump this when the analysis changes so old cached results are recomputed.
-    public static let currentVersion = 5
+    public static let currentVersion = 6
 
     public var version: Int = PhotoAnalysis.currentVersion
+    /// Face coordinates refer to the companion’s upright canvas when this is true.
+    public var measuredCompanion = false
+    /// Present when detection coordinates refer to a particular RAW rendition.
+    public var rawRendition: RawCullingRendition?
     public var pixelWidth: Int
     public var pixelHeight: Int
     public var captureDate: Date?
@@ -171,6 +199,8 @@ public struct PhotoAnalysis: Codable, Sendable, Equatable {
                   layoutSignature: try c.decodeIfPresent(Embedding.self, forKey: .layoutSignature),
                   analysisWarnings: try c.decodeIfPresent([String].self, forKey: .analysisWarnings) ?? [],
                   labels: try c.decodeIfPresent([String].self, forKey: .labels) ?? [], noiseLevel: try c.decodeIfPresent(Float.self, forKey: .noiseLevel))
+        measuredCompanion = try c.decodeIfPresent(Bool.self, forKey: .measuredCompanion) ?? false
+        rawRendition = try c.decodeIfPresent(RawCullingRendition.self, forKey: .rawRendition)
         version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
     }
 

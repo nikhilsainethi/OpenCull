@@ -24,6 +24,31 @@ final class BurstRecommendationTests: XCTestCase {
         return item
     }
 
+    func testRecoveredFaceKeepsExpressionUnknownInBestAvailable() throws {
+        var rescued = face(0.7, eyes: 0.02, pupil: 0.81)
+        rescued.recoveredAtHigherResolution = true
+        rescued.sharpness = 0
+        let normal = face(0.25)
+        let first = shot("1", [normal, rescued]), second = shot("2", [rescued, normal])
+        let result = try XCTUnwrap(BurstRecommender.recommend([first, second], options: options))
+        XCTAssertTrue(result.winnerSummary.contains("eye state unknown on 1"))
+        XCTAssertTrue(result.winnerSummary.contains("eyes appear open on 1"))
+        XCTAssertFalse(result.winnerSummary.contains("possible blink"))
+    }
+
+    func testPartiallyVisibleGroupMemberHasUnknownEyesAndStillAppearsInComparison() throws {
+        let center = face(0.45)
+        let partial = face(-0.02, eyes: 0.01, pupil: 0.85, width: 0.1)
+        let first = shot("a", [partial, center]), second = shot("b", [center, partial])
+        let compared = try XCTUnwrap(BurstRecommender.recommend([first, second], options: options))
+        XCTAssertTrue(compared.winnerSummary.contains("2/2 face positions accounted for"))
+        XCTAssertTrue(compared.winnerSummary.contains("eyes appear open on 1"))
+        XCTAssertFalse(compared.winnerSummary.contains("possible blink"))
+        XCTAssertTrue(compared.pairs.contains { $0.winnerFaceIndex == 0 && $0.runnerUpFaceIndex == 1 })
+        let messages = PeopleAssessment.reviewMessages(for: try XCTUnwrap(first.analysis), options: options)
+        XCTAssertTrue(messages.contains { $0.contains("Face 1") && $0.lowercased().contains("edge") })
+    }
+
     func testTenImperfectShotsShowDecisivePairUsingOriginalIndices() throws {
         let winner = shot("07", [face(0.45), face(0.78, pupil: 0.85), face(0.12)])
         let second = shot("04", [face(0.12), face(0.45, eyes: 0.03), face(0.78)])

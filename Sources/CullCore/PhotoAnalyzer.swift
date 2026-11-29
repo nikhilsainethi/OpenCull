@@ -28,18 +28,33 @@ public struct PhotoAnalyzer: Sendable {
         self.options = options
     }
 
-    /// Analyzes `url`. If it cannot be decoded (e.g. a RAW format ImageIO does not support),
-    /// the `fallback` file (typically the camera JPEG of a RAW+JPEG pair) is used instead.
+    /// Analyze the same camera rendition whether a JPEG is imported alone or paired with a RAW.
     public func analyze(url: URL, fallback: URL? = nil) throws -> PhotoAnalysis {
-        var source = url
-        var image = ImageLoader.loadImage(url: url, maxPixelSize: options.analysisSize)
-        if image == nil, let fallback {
-            image = ImageLoader.loadImage(url: fallback, maxPixelSize: options.analysisSize)
-            source = fallback
+        guard let loaded = ImageLoader.loadCullingImage(primary: url, companion: fallback, maxPixelSize: options.analysisSize),
+              let gray = GrayImage(cgImage: loaded.image) else { throw AnalysisError.cannotDecode(url) }
+        var metadata = ImageLoader.metadata(url: loaded.source)
+        if loaded.source != url, metadata?.captureDate == nil {
+            metadata?.captureDate = ImageLoader.metadata(url: url)?.captureDate
         }
-        guard let image, let gray = GrayImage(cgImage: image) else { throw AnalysisError.cannotDecode(url) }
-        let metadata = ImageLoader.metadata(url: url) ?? ImageLoader.metadata(url: source)
-        var analysis = analyze(image: image, gray: gray, metadata: metadata)
+        var analysis = analyze(image: loaded.image, gray: gray, metadata: metadata)
+        let measuredSize = max(loaded.image.width, loaded.image.height)
+        let rescued = Self.recoverFaces(in: analysis, measuredSize: measuredSize,
+                                        sourceSize: max(analysis.pixelWidth, analysis.pixelHeight)) { size in
+            guard !Task.isCancelled,
+                  let image = ImageLoader.loadMeasuredImage(url: loaded.source, maxPixelSize: size, rawRendition: loaded.rawRendition),
+                  max(image.width, image.height) >= size else { return [] }
+            // Landmarks are normalized to the same upright camera canvas. Measure focus,
+            // exposure, and landmark pixel support at the original culling resolution.
+            let handler = VNImageRequestHandler(cgImage: image, orientation: .up)
+            var warnings: [String] = []
+            return detectFaces(handler: handler, image: loaded.image, gray: gray, warnings: &warnings)
+        }
+        if !rescued.isEmpty {
+            analysis.faces = rescued
+            analysis.subjectSharpness = rescued.filter(\.isSignificant).compactMap(\.sharpness).min() ?? analysis.sharpness
+        }
+        analysis.measuredCompanion = loaded.source != url
+        analysis.rawRendition = loaded.rawRendition
         if ImageLoader.isRaw(url), !ImageLoader.supportsFullRawDecoding(url: url) {
             analysis.analysisWarnings.insert("Full-resolution RAW decoding is unavailable for this camera on this Mac. Analysis uses a preview or companion image; inspect it manually. Native RAW editing is unavailable.", at: 0)
         }
@@ -128,7 +143,7 @@ public struct PhotoAnalyzer: Sendable {
         let imageSize = CGSize(width: image.width, height: image.height)
         let context = BurstContextSampler(image: image)
 
-        return observations.map { face in
+        let faces = observations.map { face in
             let box = face.boundingBox // normalized, origin bottom-left
             let topLeftBox = CGRect(x: box.minX, y: 1 - box.maxY, width: box.width, height: box.height)
             let quality = qualityResults
@@ -152,12 +167,54 @@ public struct PhotoAnalyzer: Sendable {
             // both supported measurements, so one hidden eye cannot be called a blink.
             let openness = [left, right].compactMap { $0 }.max()
             let sharpness = smooth.laplacianVariance(normalizedRect: topLeftBox, padding: 0.05).map { $0 * 4 }
-            return FaceInfo(boundingBox: topLeftBox, captureQuality: quality, eyeOpenness: openness, sharpness: sharpness,
+            var info = FaceInfo(boundingBox: topLeftBox, captureQuality: quality, eyeOpenness: openness, sharpness: sharpness,
                 leftEyeOpenness: left, rightEyeOpenness: right, leftEyeConfidence: leftConfidence, rightEyeConfidence: rightConfidence,
                 yaw: face.yaw?.floatValue, pitch: face.pitch?.floatValue, roll: face.roll?.floatValue,
                 leftPupilPosition: leftPupil, rightPupilPosition: rightPupil,
                 surroundingColor: context?.color(below: topLeftBox))
+            info.exposure = gray.faceExposure(in: info.visibleBoundingBox)
+            return info
         }
+        return Self.spatiallyOrdered(faces)
+    }
+
+    /// Vision can enumerate the same faces in a different order on the very same pixels.
+    /// Keep joined measurements together and number faces from left to right, top to
+    /// bottom within narrow columns so tiny horizontal shifts in a back row do not reorder it.
+    static func spatiallyOrdered(_ faces: [FaceInfo]) -> [FaceInfo] {
+        func position(_ face: FaceInfo) -> (CGFloat, CGFloat, CGFloat, CGFloat, CGFloat) {
+            guard let box = face.visibleBoundingBox else {
+                return (.infinity, .infinity, .infinity, .infinity, .infinity)
+            }
+            return ((box.midX * 64).rounded(.down), box.midY, box.midX, box.width, box.height)
+        }
+        return faces.sorted { position($0) < position($1) }
+    }
+
+    static func recoverFaces(in analysis: PhotoAnalysis, measuredSize: Int, sourceSize: Int,
+                             detect: (Int) -> [FaceInfo]) -> [FaceInfo] {
+        let firstSize = 2400, secondSize = min(3200, sourceSize)
+        guard analysis.faces.isEmpty, !analysis.analysisWarnings.contains(where: { $0.hasPrefix(faceDetectionFailurePrefix) }),
+              measuredSize >= 1600, measuredSize < firstSize, secondSize >= firstSize + firstSize / 5 else { return [] }
+
+        func supported(_ face: FaceInfo) -> Bool {
+            guard face.visibleBoundingBox != nil,
+                  let left = face.leftEyeConfidence, let right = face.rightEyeConfidence,
+                  let lo = face.leftEyeOpenness, let ro = face.rightEyeOpenness else { return false }
+            return left > 0 && right > 0 && (0...1).contains(lo) && (0...1).contains(ro)
+        }
+        let first = detect(firstSize).filter(supported)
+        guard !first.isEmpty else { return [] }
+        let second = detect(secondSize).filter(supported)
+        let confirmed = first.compactMap { face -> FaceInfo? in
+            let matches = second.filter { overlap($0.boundingBox, face.boundingBox) >= 0.65 }
+            guard matches.count == 1,
+                  first.filter({ overlap($0.boundingBox, matches[0].boundingBox) >= 0.65 }).count == 1 else { return nil }
+            var confirmed = face
+            confirmed.recoveredAtHigherResolution = true
+            return confirmed
+        }
+        return spatiallyOrdered(confirmed)
     }
 
     /// Eye opening relative to eye width, measured along the eye's own axis so head tilt

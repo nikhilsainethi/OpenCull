@@ -3,6 +3,18 @@ import CoreML
 import Foundation
 import Vision
 
+/// Pose-validated or partially visible faces can support an identity suggestion
+/// for human review, even when their descriptors are too uncertain to auto-file.
+public struct ShootFaceEvidence: Sendable {
+    public var descriptors: [Int: [Float]]
+    public var reviewOnly: Set<Int>
+
+    public init(descriptors: [Int: [Float]] = [:], reviewOnly: Set<Int> = []) {
+        self.descriptors = descriptors
+        self.reviewOnly = reviewOnly
+    }
+}
+
 /// Generates local face-specific descriptors only when indexing a shoot's people.
 /// The keys refer to the original PhotoAnalysis.faces array, including any skipped faces.
 public enum ShootFaceMatcher {
@@ -82,47 +94,70 @@ public enum ShootFaceMatcher {
         return Float(max(-1, min(1, dot / norm)))
     }
 
+    /// For consumers that cannot carry confidence metadata, omit vectors that
+    /// may only be shown as suggestions. Use evidence(for:) to retain those.
     public static func descriptors(for item: PhotoItem) throws -> [Int: [Float]] {
+        let measured = try evidence(for: item)
+        return measured.descriptors.filter { !measured.reviewOnly.contains($0.key) }
+    }
+
+    public static func evidence(for item: PhotoItem) throws -> ShootFaceEvidence {
         let faces = item.analysis?.faces ?? []
-        guard !faces.isEmpty else { return [:] }
+        guard !faces.isEmpty else { return ShootFaceEvidence() }
         try Task.checkCancellation()
-        // Decode the same upright representation as PhotoAnalyzer, including its RAW fallback.
-        var input = ImageLoader.loadImage(url: item.url, maxPixelSize: 1600)
-        if input == nil, let fallback = item.companions.first(where: { !ImageLoader.isRaw($0) }) {
-            input = ImageLoader.loadImage(url: fallback, maxPixelSize: 1600)
+        // Landmarks must come from the same source used to produce the stored face boxes.
+        let companion = item.companions.first { !ImageLoader.isRaw($0) }
+        let sourceURL = item.analysis?.measuredCompanion == true ? companion : item.url
+        let rendition = item.analysis?.rawRendition
+        guard let sourceURL, let image = ImageLoader.loadMeasuredImage(url: sourceURL, maxPixelSize: 1600, rawRendition: rendition)
+        else { throw AnalysisError.cannotDecode(sourceURL ?? item.url) }
+        let indices = Array(faces.indices)
+        var result = try descriptors(in: image, faces: faces, indices: indices)
+        // A small face can have genuine source detail that the 1600px overview
+        // discarded. Retry only those unresolved detections, on the same source.
+        let retry = indices.filter { index in
+            guard result.descriptors[index] == nil, let b = faces[index].visibleBoundingBox else { return false }
+            let shortSide = min(b.width * CGFloat(image.width), b.height * CGFloat(image.height))
+            return shortSide >= 18 && shortSide < 64
         }
-        guard let image = input else { throw AnalysisError.cannotDecode(item.url) }
+        if !retry.isEmpty, !ImageLoader.isRaw(sourceURL) || rendition == .fullImage,
+           let larger = ImageLoader.loadMeasuredImage(url: sourceURL, maxPixelSize: 3200, rawRendition: rendition),
+           max(larger.width, larger.height) > max(image.width, image.height) {
+            let extra = try descriptors(in: larger, faces: faces, indices: retry)
+            result.descriptors.merge(extra.descriptors) { existing, _ in existing }
+            result.reviewOnly.formUnion(extra.reviewOnly)
+        }
+        return result
+    }
+
+    private static func descriptors(in image: CGImage, faces: [FaceInfo], indices: [Int]) throws -> ShootFaceEvidence {
         let size = CGSize(width: image.width, height: image.height)
-        let boxes = faces.indices.compactMap { idx -> (Int, CGRect)? in
-            let box = faces[idx].boundingBox
-            guard box.origin.x.isFinite, box.origin.y.isFinite, box.width.isFinite, box.height.isFinite,
-                  box.size.width * size.width >= 36, box.size.height * size.height >= 36,
-                  box.minX >= 0, box.maxX <= 1.0001, box.minY >= 0, box.maxY <= 1.0001 else { return nil }
+        let boxes = indices.compactMap { idx -> (Int, CGRect)? in
+            guard let box = faces[idx].visibleBoundingBox,
+                  box.width * size.width >= 36, box.height * size.height >= 36 else { return nil }
             return (idx, CGRect(x: box.minX, y: 1 - box.maxY, width: box.width, height: box.height))
         }
-        guard !boxes.isEmpty else { return [:] }
+        guard !boxes.isEmpty else { return ShootFaceEvidence() }
         let request = VNDetectFaceLandmarksRequest()
         request.inputFaceObservations = boxes.map { VNFaceObservation(boundingBox: $0.1) }
         try VNImageRequestHandler(cgImage: image, orientation: .up).perform([request])
         let source = CIImage(cgImage: image)
-        var vectors: [Int: [Float]] = [:]
+        var result = ShootFaceEvidence()
         for observation in request.results ?? [] {
             try Task.checkCancellation()
             // Vision does not guarantee detection order. Reassociate each landmark set only
             // with a single unambiguous original box before indexing the descriptor.
             let matches = boxes.filter { overlap($0.1, observation.boundingBox) >= 0.75 }
-            guard matches.count == 1, let index = matches.first?.0, vectors[index] == nil,
+            guard matches.count == 1, let index = matches.first?.0, result.descriptors[index] == nil,
                   let points = landmarks(observation, size: size),
-                  let transform = alignment(from: points, to: template) else { continue }
-            let residual = zip(points, template).reduce(0.0) { sum, pair in
-                let projected = pair.0.applying(transform)
-                let dx = Double(projected.x - pair.1.x), dy = Double(projected.y - pair.1.y)
-                return sum + dx * dx + dy * dy
+                  points.allSatisfy({ $0.x >= 0 && $0.x < size.width && $0.y >= 0 && $0.y < size.height }),
+                  let alignment = validatedAlignment(from: points, yaw: faces[index].yaw) else { continue }
+            result.descriptors[index] = try alignedDescriptor(source.transformed(by: alignment.transform))
+            if alignment.reviewOnly || faces[index].crossesFrameEdge || faces[index].recoveredAtHigherResolution == true {
+                result.reviewOnly.insert(index)
             }
-            guard sqrt(residual / 5) <= 7 else { continue }
-            vectors[index] = try alignedDescriptor(source.transformed(by: transform))
         }
-        return vectors
+        return result
     }
 
     private static func overlap(_ a: CGRect, _ b: CGRect) -> CGFloat {
@@ -147,6 +182,35 @@ public enum ShootFaceMatcher {
               let leftMouth = lips.min(by: { $0.x < $1.x }), let rightMouth = lips.max(by: { $0.x < $1.x })
         else { return nil }
         return [eye1, eye2].sorted { $0.x < $1.x } + [nose, leftMouth, rightMouth]
+    }
+
+    /// SFace always gets the same canonical frontal crop. When Vision measured a
+    /// turned head, validate landmark geometry against its projected shape too.
+    /// Yaw shortens the horizontal eye spacing and moves the projecting nose.
+    static func validatedAlignment(from points: [CGPoint], yaw: Float?) -> (transform: CGAffineTransform, reviewOnly: Bool)? {
+        guard let transform = alignment(from: points, to: template) else { return nil }
+        func rms(_ fit: CGAffineTransform, _ target: [CGPoint]) -> Double {
+            let sum = zip(points, target).reduce(0.0) { sum, pair in
+                let p = pair.0.applying(fit)
+                let dx = Double(p.x - pair.1.x), dy = Double(p.y - pair.1.y)
+                return sum + dx * dx + dy * dy
+            }
+            return sqrt(sum / Double(target.count))
+        }
+        let frontalError = rms(transform, template)
+        if frontalError <= 7 { return (transform, false) }
+        guard frontalError <= 11, let yaw, yaw.isFinite, (0.30...1.22).contains(abs(yaw)) else { return nil }
+        let angle = Double(yaw)
+        let center = (template[0].x + template[1].x) / 2
+        let span = template[1].x - template[0].x
+        // Approximate landmark depth in units of interocular width. This coarse
+        // rigid-head projection checks pose; it does not deform the source pixels.
+        let depths: [CGFloat] = [0, 0, span / 3, span / 10, span / 10]
+        let projected = zip(template, depths).map { anchor, depth in
+            CGPoint(x: center + (anchor.x - center) * Darwin.cos(angle) + depth * Darwin.sin(angle), y: anchor.y)
+        }
+        guard let posedFit = alignment(from: points, to: projected), rms(posedFit, projected) <= 7 else { return nil }
+        return (transform, true)
     }
 
     /// Least-squares translation, rotation and uniform scale from measured to canonical landmarks.
