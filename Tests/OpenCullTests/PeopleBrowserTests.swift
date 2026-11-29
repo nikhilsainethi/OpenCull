@@ -63,6 +63,20 @@ final class PeopleBrowserTests: XCTestCase {
         XCTAssertEqual(PeopleBrowserCatalog([whole, matched, confirmed]).referenceByPerson[1]?.id, "c")
     }
 
+    func testRepeatedFacesKeepIndividualReviewAndExcludeOccupiedDestinations() throws {
+        let a = try row("a", photo: "frame1", person: nil, source: "pending")
+        let b = try row("b", photo: "frame2", person: nil, source: "pending")
+        let occupied = try row("c", photo: "frame2", person: 1, source: "seed")
+        let other = try row("d", photo: "frame3", person: 2, source: "seed")
+        let catalog = PeopleBrowserCatalog([a, b, occupied, other], repeatedMatches: [["a", "b"]])
+        XCTAssertEqual(catalog.repeatedKeys, ["a"])
+        XCTAssertEqual(catalog.rows(in: .repeated("a"), bucket: nil).map(\.id), ["a", "b"])
+        XCTAssertEqual(catalog.availablePeople(forGroup: "a"), [2])
+        XCTAssertEqual(catalog.selected("b", in: .repeated("a"), bucket: nil)?.id, "b")
+        XCTAssertNil(catalog.selected("d", in: .repeated("a"), bucket: nil))
+        XCTAssertEqual(catalog.pending.count, 2)
+    }
+
     // The browser projects persisted rows; fixtures deliberately isolate the projection
     // from the face matching thresholds and quality classifier.
     private func row(_ id: String, photo: String, person: Int?, source: String,

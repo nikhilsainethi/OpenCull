@@ -65,7 +65,7 @@ final class BurstComparisonViewTests: XCTestCase {
 
     func testUnsupportedRawUsesItsOwnAvailablePixelsBeforeADifferentlyFramedCompanion() async throws {
         let (raw, companion) = try makeRawAndCompanion()
-        try writePNG(width: 80, height: 40, to: raw)
+        try writeFixture(width: 80, height: 40, to: raw)
         let item = PhotoItem(url: raw, companions: [companion])
         let preview = await PreviewCache.shared.burstPreview(for: item, size: 0)
         XCTAssertEqual(preview.source, .embeddedRaw)
@@ -78,9 +78,29 @@ final class BurstComparisonViewTests: XCTestCase {
         XCTAssertEqual(edited?.height, 96)
     }
 
+    func testPrimaryRawReviewKeepsRecordedRenditionAcrossSizesAndCachedAnalysis() async throws {
+        let (raw, _) = try makeRawAndCompanion()
+        try writeFixture(width: 150, height: 80, to: raw)
+        var item = PhotoItem(url: raw)
+        let original = try PhotoAnalyzer().analyze(url: raw)
+        XCTAssertEqual(original.rawRendition, .cameraPreview)
+        item.analysis = try JSONDecoder().decode(PhotoAnalysis.self, from: JSONEncoder().encode(original))
+        XCTAssertEqual(item.analysis?.rawRendition, .cameraPreview)
+        for size in [64, 1200, 0] {
+            let inspected = await PreviewCache.shared.burstPreview(for: item, size: size)
+            XCTAssertEqual(inspected.source, .embeddedRaw)
+            guard case .image(let image) = inspected.result else { return XCTFail("Missing measured RAW preview") }
+            XCTAssertEqual(image.width, size == 64 ? 64 : 150)
+        }
+        // A full-image face must never be shown against these preview-only bytes.
+        item.analysis?.rawRendition = .fullImage
+        let wrongCanvas = await PreviewCache.shared.burstPreview(for: item, size: 0)
+        guard case .failure = wrongCanvas.result else { return XCTFail("Cross-rendition cache reuse") }
+    }
+
     func testOversizedReviewRepresentationDisclosesItsDecodeLimit() async throws {
         let (raw, _) = try makeRawAndCompanion()
-        try writePNG(width: 8500, height: 32, to: raw)
+        try writeFixture(width: 8500, height: 32, to: raw)
         let preview = await PreviewCache.shared.burstPreview(for: PhotoItem(url: raw), size: 0)
         XCTAssertEqual(preview.source, .limitedRaw(8192))
         guard case .image(let image) = preview.result else { return XCTFail("Expected a bounded preview") }
@@ -97,28 +117,64 @@ final class BurstComparisonViewTests: XCTestCase {
         XCTAssertEqual(image.height, 96)
     }
 
+    func testCameraJPEGControlsPairMeasurementsAndInspectionThroughBothRepresentations() async throws {
+        let (raw, _) = try makeRawAndCompanion()
+        let companion = raw.deletingPathExtension().appendingPathExtension("JPG")
+        try writeFixture(width: 48, height: 96, to: companion, type: "public.jpeg")
+        try writeFixture(width: 88, height: 48, to: raw)
+        let item = PhotoItem(url: raw, companions: [companion])
+        let pair = try PhotoAnalyzer().analyze(url: raw, fallback: companion)
+        let standalone = try PhotoAnalyzer().analyze(url: companion)
+        XCTAssertTrue(pair.measuredCompanion)
+        XCTAssertFalse(standalone.measuredCompanion)
+        XCTAssertEqual(pair.pixelWidth, standalone.pixelWidth)
+        XCTAssertEqual(pair.pixelHeight, standalone.pixelHeight)
+        XCTAssertEqual(pair.layoutSignature, standalone.layoutSignature)
+        let preview = await PreviewCache.shared.burstPreview(for: item, size: 0)
+        XCTAssertEqual(preview.source, .companion(companion.lastPathComponent))
+        guard case .image(let image) = preview.result else { return XCTFail("Missing paired preview") }
+        XCTAssertEqual(image.height, standalone.pixelHeight)
+
+        var measured = item
+        measured.analysis = pair
+        try Data([0, 1]).write(to: companion)
+        let invalidated = await PreviewCache.shared.burstPreview(for: measured, size: 0)
+        guard case .failure = invalidated.result else { return XCTFail("Never show a face crop on a different rendition") }
+        let recovered = try PhotoAnalyzer().analyze(url: raw, fallback: companion)
+        XCTAssertFalse(recovered.measuredCompanion)
+        XCTAssertEqual(recovered.pixelWidth, 88)
+        measured.analysis = recovered
+        try writeFixture(width: 48, height: 96, to: companion, type: "public.jpeg")
+        let restored = await PreviewCache.shared.burstPreview(for: measured, size: 0)
+        XCTAssertEqual(restored.source, .embeddedRaw)
+        guard case .image(let recoveredImage) = restored.result else { return XCTFail("Missing primary pixels") }
+        XCTAssertEqual(recoveredImage.width, recovered.pixelWidth)
+    }
+
     private func makeRawAndCompanion() throws -> (URL, URL) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         let companion = directory.appendingPathComponent("shot.png")
-        try writePNG(width: 48, height: 96, to: companion)
+        try writeFixture(width: 48, height: 96, to: companion)
         return (directory.appendingPathComponent("shot.kdc"), companion)
     }
 
-    private func writePNG(width: Int, height: Int, to url: URL) throws {
+    private func writeFixture(width: Int, height: Int, to url: URL, type: String = "public.png") throws {
         let pixels = Data(repeating: 100, count: width * height)
         let provider = try XCTUnwrap(CGDataProvider(data: pixels as CFData))
         let image = try XCTUnwrap(CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8,
             bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: [], provider: provider,
             decode: nil, shouldInterpolate: false, intent: .defaultIntent))
-        let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil))
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, type as CFString, 1, nil))
         CGImageDestinationAddImage(dest, image, nil)
         XCTAssertTrue(CGImageDestinationFinalize(dest))
     }
 
     func testMalformedBoxCannotDisplayAnUnrelatedCrop() {
-        for box in [CGRect.null, .zero, CGRect(x: 0.9, y: 0, width: 0.2, height: 0.1),
+        let edge = FaceInfo(boundingBox: CGRect(x: 0.9, y: 0, width: 0.2, height: 0.1))
+        XCTAssertEqual(BurstComparisonSheet.face(at: 0, in: [edge]), edge)
+        for box in [CGRect.null, .zero, CGRect(x: 1.1, y: 0, width: 0.2, height: 0.1),
                     CGRect(x: 0.1, y: 0.1, width: -0.1, height: 0.3)] {
             XCTAssertNil(BurstComparisonSheet.face(at: 0, in: [FaceInfo(boundingBox: box)]))
         }

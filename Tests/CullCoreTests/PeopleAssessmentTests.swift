@@ -85,6 +85,116 @@ final class PeopleAssessmentTests: XCTestCase {
         XCTAssertFalse(items[0].issues.contains(.eyesClosed))
     }
 
+    func testDetectorPermutationKeepsTheSameSpatialFaceNumbersAndMeasurements() {
+        let left = FaceInfo(boundingBox: CGRect(x: -0.03, y: 0.6, width: 0.12, height: 0.20),
+                            captureQuality: 0.15, leftEyeOpenness: 0.08)
+        // Both centers lie in the same narrow image column, on separate rows.
+        let top = FaceInfo(boundingBox: CGRect(x: 0.302, y: 0.10, width: 0.10, height: 0.20),
+                           captureQuality: 0.45, leftEyeOpenness: 0.22)
+        let bottom = FaceInfo(boundingBox: CGRect(x: 0.301, y: 0.70, width: 0.10, height: 0.20),
+                              captureQuality: 0.65, leftEyeOpenness: 0.35)
+        let right = FaceInfo(boundingBox: CGRect(x: 0.65, y: 0.25, width: 0.13, height: 0.20),
+                             captureQuality: 0.95, leftEyeOpenness: 0.31)
+        let ordered = [left, top, bottom, right]
+        for input in [[bottom, right, left, top], ordered.reversed().map { $0 }, ordered] {
+            XCTAssertEqual(PhotoAnalyzer.spatiallyOrdered(input), ordered)
+        }
+    }
+
+    func testEmptyPhotoRetryRequiresTwoScalesAndClearUniqueLandmarks() {
+        let candidate = face()
+        var oneEye = candidate
+        oneEye.rightEyeConfidence = nil
+        var calls: [Int] = []
+        func retry(_ first: PhotoAnalysis, native: Int = 5000, candidateFaces: [FaceInfo], confirmation: [FaceInfo]) -> [FaceInfo] {
+            calls = []
+            return PhotoAnalyzer.recoverFaces(in: first, measuredSize: 1600, sourceSize: native) { limit in
+                calls.append(limit)
+                return limit == 2400 ? candidateFaces : confirmation
+            }
+        }
+        let blank = analysis([])
+        XCTAssertTrue(retry(analysis([candidate]), candidateFaces: [candidate], confirmation: [candidate]).isEmpty)
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertTrue(retry(blank, native: 1200, candidateFaces: [candidate], confirmation: [candidate]).isEmpty)
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertTrue(retry(blank, candidateFaces: [oneEye], confirmation: [candidate]).isEmpty)
+        XCTAssertEqual(calls, [2400])
+        XCTAssertTrue(retry(blank, candidateFaces: [candidate], confirmation: []).isEmpty)
+        XCTAssertTrue(retry(blank, candidateFaces: [candidate, candidate], confirmation: [candidate]).isEmpty)
+        let recovered = retry(blank, candidateFaces: [candidate], confirmation: [candidate])
+        XCTAssertEqual(calls, [2400, 3200])
+        XCTAssertEqual(recovered.first?.boundingBox, candidate.boundingBox)
+        XCTAssertEqual(recovered.first.map { PersonPhotoQuality.assess($0, in: blank, options: .init()).0 }, .review)
+    }
+
+    func testSourcePolicyInvalidatesTheOldAnalysisCache() throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let store = SessionStore(folder: temp.appendingPathComponent("photos"), baseDirectory: temp)
+        var old = analysis([face()])
+        old.version = 5
+        try store.saveAnalysis(["old": old, "new": analysis([face()])])
+        XCTAssertEqual(Set(try store.readAnalysis().keys), ["new"])
+    }
+
+    func testModerateSquintDoesNotTriggerAConfidentBlinkRejection() {
+        let squint = face(left: 0.110, right: 0.105)
+        XCTAssertEqual(PeopleAssessment.assess(squint).eyeState, .unknown)
+        XCTAssertEqual(PersonPhotoQuality.assess(squint, in: analysis([squint]), options: .init()).0, .review)
+        let blink = face(left: 0.043, right: 0.048)
+        XCTAssertEqual(PersonPhotoQuality.assess(blink, in: analysis([blink]), options: .init()).0, .bad)
+    }
+
+    func testFaceExposureUsesTheInteriorAndRequiresResolvedPixels() throws {
+        var pixels = [UInt8](repeating: 255, count: 100 * 100)
+        for y in 20..<80 {
+            for x in 20..<80 { pixels[y * 100 + x] = y < 50 ? 0 : 96 }
+        }
+        let gray = GrayImage(width: 100, height: 100, pixels: pixels)
+        let region = try XCTUnwrap(gray.faceExposure(in: CGRect(x: 0, y: 0, width: 1, height: 1)))
+        XCTAssertEqual(region.mean, 48.0 / 255, accuracy: 0.0001)
+        XCTAssertEqual(region.shadowClipping, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(region.highlightClipping, 0)
+        XCTAssertGreaterThan(gray.exposure().highlightClipping, 0.6)
+        XCTAssertNil(gray.faceExposure(in: CGRect(x: 0, y: 0, width: 0.1, height: 0.1)))
+        XCTAssertNil(gray.faceExposure(in: nil))
+    }
+
+    func testPerPersonExposureDistinguishesFaceClippingFromBrightBackground() throws {
+        func measuredFace(mean: Double, highlights: Double) throws -> FaceInfo {
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(face())) as? [String: Any])
+            object["exposure"] = ["mean": mean, "highlightClipping": highlights, "shadowClipping": 0]
+            return try JSONDecoder().decode(FaceInfo.self, from: JSONSerialization.data(withJSONObject: object))
+        }
+        var highKey = analysis([])
+        highKey.highlightClipping = 0.30
+        highKey.meanLuminance = 0.78
+        let wellExposed = try measuredFace(mean: 0.35, highlights: 0.01)
+        let clipped = try measuredFace(mean: 0.96, highlights: 0.65)
+        let options = ScoringOptions()
+        XCTAssertEqual(PersonPhotoQuality.assess(wellExposed, in: highKey, options: options).0, .good)
+        XCTAssertEqual(PersonPhotoQuality.assess(clipped, in: analysis([]), options: options).0, .review)
+        XCTAssertEqual(PersonPhotoQuality.assess(face(), in: highKey, options: options).0, .review)
+        highKey.highlightClipping = 0.8
+        XCTAssertEqual(PersonPhotoQuality.assess(wellExposed, in: highKey, options: options).0, .review)
+    }
+
+    func testPerPersonQualityRespectsIntentAndBothEyesOnTurnedFaces() {
+        let turned = face(left: 0.24, right: 0.25, yaw: 0.52, pupil: nil)
+        let hidden = face(left: nil, right: 0.25, yaw: 0.52, pupil: nil)
+        let narrowed = face(left: 0.06, right: 0.25, yaw: 0.52, pupil: nil)
+        for intent in ShootingIntent.allCases {
+            var options = ScoringOptions()
+            options.shootingIntent = intent
+            XCTAssertEqual(PersonPhotoQuality.assess(turned, in: analysis([turned]), options: options).0,
+                           intent.requiresCameraAttention ? .review : .good, intent.rawValue)
+            for doubtful in [hidden, narrowed] {
+                XCTAssertEqual(PersonPhotoQuality.assess(doubtful, in: analysis([doubtful]), options: options).0, .review)
+            }
+        }
+    }
+
     func testProfileHiddenEyeAndLowConfidenceStayUnknown() {
         let uncertain = [face(left: 0.03, right: 0.03, yaw: 0.9),
                          face(left: nil, right: 0.03, yaw: 0.9),

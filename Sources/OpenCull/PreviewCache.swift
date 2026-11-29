@@ -52,6 +52,12 @@ actor PreviewCache {
         return "\(files)#\(size)#\(edits)"
     }
 
+    nonisolated static func measuredCanvas(for item: PhotoItem) -> String {
+        guard let analysis = item.analysis else { return "auto" }
+        if analysis.measuredCompanion { return "companion" }
+        return analysis.rawRendition?.rawValue ?? "primary"
+    }
+
     func image(for item: PhotoItem, size: Int, recipe: EditRecipe = .identity) async -> CGImage? {
         if case .image(let image) = await result(for: item, size: size, recipe: recipe) { return image }
         return nil
@@ -66,26 +72,47 @@ actor PreviewCache {
     }
 
     private func load(_ item: PhotoItem, size: Int, recipe: EditRecipe, preferRawPreview: Bool) async -> SourcedPreview {
-        let key = Self.versionKey(for: item, size: size, recipe: recipe) + (preferRawPreview ? "#burst" : "")
+        let sourceKey = Self.measuredCanvas(for: item)
+        let key = Self.versionKey(for: item, size: size, recipe: recipe) + (preferRawPreview ? "#inspection-" + sourceKey : "")
         if let hit = cache.object(forKey: key as NSString) { return SourcedPreview(result: .image(hit.image), source: hit.source) }
         if let job = pending[key] { return await job.value }
         let job = Task.detached(priority: .userInitiated) { () -> SourcedPreview in
             var files = item.allFiles
-            // Vision examines the primary RAW preview first. Using a companion
-            // ahead of it could center the face on a different camera crop.
-            if preferRawPreview && !ImageLoader.supportsFullRawDecoding(url: item.url) {
-                // ImageIO may synthesize a thumbnail when the container has none.
-                // Bound simultaneous review decodes and identify a capped representation.
-                let limit = size > 0 ? size : 8192
-                if let embedded = ImageLoader.loadImage(url: item.url, maxPixelSize: limit) {
-                    let source: PreviewSource = size == 0 && max(embedded.width, embedded.height) >= limit
-                        ? .limitedRaw(limit) : .embeddedRaw
-                    return SourcedPreview(result: .image(embedded), source: source)
+            if preferRawPreview {
+                let companion = item.companions.first { !ImageLoader.isRaw($0) }
+                if let analysis = item.analysis {
+                    files = analysis.measuredCompanion ? [companion].compactMap { $0 } : [item.url]
+                } else {
+                    files = ImageLoader.cullingSources(primary: item.url, companion: companion)
                 }
-                files = item.companions.first { !ImageLoader.isRaw($0) }.map { [$0] } ?? []
             }
             var lastError = "Could not decode this photo."
             for file in files {
+                if preferRawPreview && file != item.url {
+                    // Use the same orientation and camera crop as the face analysis.
+                    if let image = ImageLoader.loadImage(url: file, maxPixelSize: size > 0 ? size : 100_000) {
+                        return SourcedPreview(result: .image(image), source: .companion(file.lastPathComponent))
+                    }
+                    continue
+                }
+                if preferRawPreview, let rendition = item.analysis?.rawRendition {
+                    let limit = size > 0 ? size : (rendition == .cameraPreview ? 8192 : 100_000)
+                    if let image = ImageLoader.loadMeasuredImage(url: file, maxPixelSize: limit, rawRendition: rendition) {
+                        let preview: PreviewSource = size == 0 && max(image.width, image.height) >= limit
+                            ? .limitedRaw(limit) : .embeddedRaw
+                        return SourcedPreview(result: .image(image), source: rendition == .fullImage ? .original : preview)
+                    }
+                    continue
+                }
+                if preferRawPreview && !ImageLoader.supportsFullRawDecoding(url: file) {
+                    let limit = size > 0 ? size : 8192
+                    if let embedded = ImageLoader.loadImage(url: file, maxPixelSize: limit) {
+                        let source: PreviewSource = size == 0 && max(embedded.width, embedded.height) >= limit
+                            ? .limitedRaw(limit) : .embeddedRaw
+                        return SourcedPreview(result: .image(embedded), source: source)
+                    }
+                    continue
+                }
                 do {
                     let image = try PhotoEditor.render(url: file, recipe: recipe, maxPixelSize: size > 0 ? size : nil)
                     return SourcedPreview(result: .image(image), source: file == item.url ? .original : .companion(file.lastPathComponent))

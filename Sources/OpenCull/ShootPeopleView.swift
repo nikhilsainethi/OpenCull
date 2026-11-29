@@ -3,7 +3,7 @@ import SwiftUI
 
 enum PeopleSection: Hashable {
     case matches, ignored
-    case person(Int)
+    case person(Int), repeated(String)
 }
 
 /// Rebuild once when an index changes. A group photo can occur under several
@@ -19,7 +19,11 @@ struct PeopleBrowserCatalog {
     private var byBucket: [Int: [PersonBucket: [ShootPersonFace]]] = [:]
     private var byID: [String: ShootPersonFace] = [:]
 
-    init(_ faces: [ShootPersonFace] = []) {
+    private(set) var repeatedKeys: [String] = []
+    private var repeatedRows: [String: [ShootPersonFace]] = [:]
+    private var repeatedKeyByFace: [String: String] = [:]
+
+    init(_ faces: [ShootPersonFace] = [], repeatedMatches: [[String]] = []) {
         for face in faces {
             byID[face.id] = face
             if face.isIgnored { ignored.append(face); continue }
@@ -36,6 +40,14 @@ struct PeopleBrowserCatalog {
             }
         }
         personIDs = members.keys.sorted()
+        for ids in repeatedMatches {
+            let rows = ids.compactMap { byID[$0] }
+            guard let key = rows.first?.id, rows.count > 1, rows.count == ids.count,
+                  rows.allSatisfy({ $0.personID == nil && !$0.isIgnored && $0.faceIndex >= 0 }) else { continue }
+            repeatedRows[key] = rows
+            repeatedKeys.append(key)
+            for row in rows { repeatedKeyByFace[row.id] = key }
+        }
     }
 
     private static func referenceRank(_ face: ShootPersonFace) -> Int {
@@ -45,6 +57,7 @@ struct PeopleBrowserCatalog {
 
     func rows(in section: PeopleSection, bucket: PersonBucket?) -> [ShootPersonFace] {
         switch section {
+        case .repeated(let key): return repeatedRows[key] ?? []
         case .matches: return pending
         case .ignored: return ignored
         case .person(let id):
@@ -56,11 +69,18 @@ struct PeopleBrowserCatalog {
     func selected(_ id: String?, in section: PeopleSection, bucket: PersonBucket?) -> ShootPersonFace? {
         guard let id, let face = byID[id] else { return nil }
         switch section {
+        case .repeated(let key): return repeatedKeyByFace[id] == key ? face : nil
         case .matches: return face.personID == nil && !face.isIgnored ? face : nil
         case .ignored: return face.isIgnored ? face : nil
         case .person(let person):
             return face.personID == person && (bucket == nil || bucket == face.bucket) ? face : nil
         }
+    }
+
+    func availablePeople(forGroup key: String) -> [Int] {
+        guard let rows = repeatedRows[key] else { return [] }
+        let occupied = rows.reduce(into: Set<Int>()) { $0.formUnion(assignedByPhoto[$1.photoID] ?? []) }
+        return personIDs.filter { !occupied.contains($0) }
     }
 
     func availablePeople(for photoID: String) -> [Int] {
@@ -85,6 +105,7 @@ struct ShootPeopleView: View {
 
     private var activeSection: PeopleSection {
         if let section {
+            if case let .repeated(key) = section, !catalog.repeatedKeys.contains(key) { return .matches }
             if case let .person(number) = section, catalog.members[number] == nil {
                 return catalog.personIDs.first.map(PeopleSection.person) ?? .matches
             }
@@ -133,7 +154,7 @@ struct ShootPeopleView: View {
             }
         }
         .onChange(of: model.peopleRevision, initial: true) { _, _ in
-            catalog = PeopleBrowserCatalog(model.shootPeople.faces)
+            catalog = PeopleBrowserCatalog(model.shootPeople.faces, repeatedMatches: model.shootPeople.repeatedMatches)
         }
         .task(id: model.isOpening || model.isAnalyzing || model.hasIndexedPeople) {
             if !model.isOpening && !model.isAnalyzing && !model.hasIndexedPeople { model.refreshPeople() }
@@ -152,6 +173,17 @@ struct ShootPeopleView: View {
                         .badge(catalog.ignored.count).tag(PeopleSection.ignored)
                 }
             }
+            if !catalog.repeatedKeys.isEmpty {
+                Section("Repeated faces to confirm") {
+                    ForEach(catalog.repeatedKeys, id: \.self) { key in
+                        let rows = catalog.rows(in: .repeated(key), bucket: nil)
+                        if let row = rows.first, let item = model.item(withID: row.photoID) {
+                            Label(item.fileName, systemImage: "person.2")
+                                .lineLimit(1).badge(rows.count).tag(PeopleSection.repeated(key))
+                        }
+                    }
+                }
+            }
             Section("People in this shoot") {
                 ForEach(catalog.personIDs, id: \.self) { id in
                     Label("Person \(id)", systemImage: "person.fill")
@@ -165,6 +197,13 @@ struct ShootPeopleView: View {
         let section = activeSection
         let rows = catalog.rows(in: section, bucket: filter)
         switch section {
+        case .repeated(let key):
+            VStack(spacing: 0) {
+                RepeatedFaceActions(rows: rows, targets: catalog.availablePeople(forGroup: key),
+                                    references: catalog.referenceByPerson)
+                Divider()
+                facesPane(rows: rows, title: "Repeated faces", person: nil)
+            }
         case .matches: facesPane(rows: rows, title: "Uncertain matches", person: nil)
         case .ignored: facesPane(rows: rows, title: "Ignored", person: nil)
         case .person(let person): facesPane(rows: rows, title: "Person \(person)", person: person)

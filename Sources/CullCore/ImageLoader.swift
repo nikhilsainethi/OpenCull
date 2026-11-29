@@ -3,6 +3,12 @@ import CoreImage
 import Foundation
 import ImageIO
 
+/// The ImageIO rendering used by Vision on a primary RAW. A camera preview
+/// may have a different crop from the decoded sensor image.
+public enum RawCullingRendition: String, Codable, Sendable {
+    case cameraPreview, fullImage
+}
+
 /// Fast image decoding with ImageIO. For RAW files the camera's embedded JPEG preview is
 /// used whenever it is large enough, which is far faster than decoding the RAW data.
 public enum ImageLoader {
@@ -26,6 +32,44 @@ public enum ImageLoader {
 
     static func hasFullRawDecoder(_ filter: CIRAWFilter) -> Bool {
         filter.supportedDecoderVersions.contains { $0 != .none && !$0.rawValue.isEmpty }
+    }
+
+    /// The camera JPEG defines the culling canvas for a RAW+JPEG pair. RAW-only
+    /// and other file types retain their ordinary decode and fallback order.
+    public static func cullingSources(primary: URL, companion: URL?) -> [URL] {
+        guard let companion, companion != primary else { return [primary] }
+        if isRaw(primary), ["jpg", "jpeg"].contains(companion.pathExtension.lowercased()) {
+            return [companion, primary]
+        }
+        return [primary, companion]
+    }
+
+    static func loadCullingImage(primary: URL, companion: URL?, maxPixelSize: Int) -> (image: CGImage, source: URL, rawRendition: RawCullingRendition?)? {
+        for source in cullingSources(primary: primary, companion: companion) {
+            let rendition: RawCullingRendition? = isRaw(source)
+                ? (supportsFullRawDecoding(url: source) ? .fullImage : .cameraPreview) : nil
+            if let image = loadMeasuredImage(url: source, maxPixelSize: maxPixelSize, rawRendition: rendition) {
+                return (image, source, rendition)
+            }
+            // A listed RAW decoder can still fail on a particular file.
+            if rendition == .fullImage,
+               let preview = loadMeasuredImage(url: source, maxPixelSize: maxPixelSize, rawRendition: .cameraPreview) {
+                return (preview, source, .cameraPreview)
+            }
+        }
+        return nil
+    }
+
+    /// Recreate the analysis canvas at another display or descriptor resolution.
+    /// Geometry-bearing consumers must never fall back to a different rendition.
+    public static func loadMeasuredImage(url: URL, maxPixelSize: Int, rawRendition: RawCullingRendition?) -> CGImage? {
+        guard let rawRendition else { return loadImage(url: url, maxPixelSize: maxPixelSize) }
+        guard isRaw(url), (1...100_000).contains(maxPixelSize),
+              rawRendition != .fullImage || supportsFullRawDecoding(url: url),
+              let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else { return nil }
+        return thumbnail(source: source, index: CGImageSourceGetPrimaryImageIndex(source), maxPixelSize: maxPixelSize,
+                         forceDecode: rawRendition == .fullImage)
     }
 
     /// Decodes an upright (orientation applied) image whose longest side is at most `maxPixelSize`.

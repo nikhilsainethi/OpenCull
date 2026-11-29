@@ -82,7 +82,7 @@ final class LibraryModel {
     @ObservationIgnored private var peopleRequest = UUID()
     @ObservationIgnored private var peopleCancellation: Progress?
     @ObservationIgnored private var peopleDirty = false
-    @ObservationIgnored private let describeFaces: FaceDescriptorReader
+    @ObservationIgnored private let describeFaces: FaceEvidenceReader
     private(set) var isAnalyzing = false
     private(set) var analyzedCount = 0
     private(set) var isExporting = false
@@ -152,10 +152,14 @@ final class LibraryModel {
     init(appDataDirectory: URL? = nil, defaults: UserDefaults = .standard,
          analyze: @escaping @Sendable (URL, URL?) throws -> PhotoAnalysis = { try PhotoAnalyzer().analyze(url: $0, fallback: $1) },
          scan: @escaping @Sendable (URL, Bool) throws -> [PhotoItem] = { try PhotoScanner.scan(folder: $0, recursive: $1) },
-         describeFaces: @escaping FaceDescriptorReader = { try ShootFaceMatcher.descriptors(for: $0) },
+         describeFaces: FaceDescriptorReader? = nil,
          presentDestination: @escaping DestinationPanelPresenter = LibraryModel.presentDestinationPanel) {
         self.defaults = defaults
-        self.describeFaces = describeFaces
+        if let describeFaces {
+            self.describeFaces = { item in ShootFaceEvidence(descriptors: try describeFaces(item)) }
+        } else {
+            self.describeFaces = { item in try ShootFaceMatcher.evidence(for: item) }
+        }
         analyzePhoto = analyze
         scanPhotos = scan
         self.presentDestination = presentDestination
@@ -930,6 +934,14 @@ final class LibraryModel {
 
     private var canChangePeople: Bool {
         hasIndexedPeople && !isIndexingPeople && !isOpening && !isExporting && !isImporting && !isChoosingDestination
+    }
+
+    func assignRepeatedPeople(faceIDs: [String], to personID: Int?) -> Bool {
+        guard canChangePeople, let first = faceIDs.first,
+              shootPeople.repeatedMatches.contains(faceIDs),
+              shootPeople.assignRepeated(faceID: first, to: personID) else { return false }
+        peopleDidChange()
+        return true
     }
 
     func assignPerson(faceID: String, to personID: Int?) {

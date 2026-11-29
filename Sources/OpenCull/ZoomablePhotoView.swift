@@ -19,17 +19,26 @@ struct ZoomablePhotoView: View {
     @State private var loadedKey: String?
 
     private var hasGeometryEdits: Bool { recipe.crop != nil || recipe.rotation != 0 }
+    private var usesMeasuredPreview: Bool {
+        inspectingBurst || (recipe.isIdentity && model.mode != .edit && measurementsUseSpecificCanvas)
+    }
+    private var measurementsUseSpecificCanvas: Bool {
+        item.analysis?.measuredCompanion == true || item.analysis?.rawRendition != nil
+    }
+    private var usesDifferentCanvas: Bool { measurementsUseSpecificCanvas && !usesMeasuredPreview }
     private var size: Int { zoom == .fit ? 2400 : 0 }
     private var renderKey: String {
-        PreviewCache.versionKey(for: item, size: size, recipe: recipe) + (inspectingBurst ? "#burst-review" : "")
+        let source = PreviewCache.measuredCanvas(for: item)
+        return PreviewCache.versionKey(for: item, size: size, recipe: recipe) + (usesMeasuredPreview ? "#review-" + source : "")
     }
     private var focusFace: CGRect? {
         guard zoom != .actual || centerAtActualSize else { return nil }
-        guard !hasGeometryEdits, let analysis = item.analysis else { return nil }
-        if let keyFace, analysis.faces.indices.contains(keyFace) { return analysis.faces[keyFace].boundingBox }
+        guard !hasGeometryEdits, !usesDifferentCanvas, let analysis = item.analysis else { return nil }
+        if let keyFace, analysis.faces.indices.contains(keyFace) { return analysis.faces[keyFace].visibleBoundingBox }
         if centerAtActualSize { return nil }
         return (analysis.significantFaces.isEmpty ? analysis.faces : analysis.significantFaces)
-            .max { $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height }?.boundingBox
+            .compactMap(\.visibleBoundingBox)
+            .max { $0.width * $0.height < $1.width * $1.height }
     }
 
     var body: some View {
@@ -37,7 +46,7 @@ struct ZoomablePhotoView: View {
             Color.black
             if let image, loadedKey == renderKey {
                 NativePhotoViewport(image: image, identity: renderKey, zoom: zoom, face: focusFace,
-                                    faces: showFaceBoxes && !hasGeometryEdits ? item.analysis?.faces ?? [] : [],
+                                    faces: showFaceBoxes && !hasGeometryEdits && !usesDifferentCanvas ? item.analysis?.faces ?? [] : [],
                                     threshold: model.scoring.eyesClosedThreshold, keyFace: keyFace, name: item.fileName,
                                     frameBurstFace: inspectingBurst)
             } else if let error, loadedKey == renderKey {
@@ -57,7 +66,7 @@ struct ZoomablePhotoView: View {
         .task(id: renderKey) {
             let key = renderKey
             let loaded: SourcedPreview
-            if inspectingBurst {
+            if usesMeasuredPreview {
                 loaded = await PreviewCache.shared.burstPreview(for: item, size: size)
             } else {
                 loaded = SourcedPreview(result: await PreviewCache.shared.result(for: item, size: size, recipe: recipe), source: .original)
@@ -73,6 +82,7 @@ struct ZoomablePhotoView: View {
     }
 
     private var reviewHint: String {
+        if usesDifferentCanvas && (zoom == .face || showFaceBoxes) { return "View the unedited photo in Cull to inspect face measurements on their original canvas." }
         if zoom == .face && hasGeometryEdits { return "100% · Face coordinates are unavailable after crop or rotation" }
         if zoom == .face && focusFace == nil { return "100% · No detected face · Drag to pan" }
         if showFaceBoxes && hasGeometryEdits { return "Face boxes hidden after crop or rotation" }
@@ -212,7 +222,7 @@ private final class PhotoCanvasView: NSView, ReviewKeyboardResponder {
         photo.draw(in: imageRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true,
                    hints: [.interpolation: NSImageInterpolation.high])
         for (index, face) in faces.enumerated() {
-            let box = face.boundingBox
+            guard let box = face.visibleBoundingBox else { continue }
             let rect = CGRect(x: imageRect.minX + box.minX * imageRect.width, y: imageRect.minY + box.minY * imageRect.height,
                               width: box.width * imageRect.width, height: box.height * imageRect.height)
             let color: NSColor

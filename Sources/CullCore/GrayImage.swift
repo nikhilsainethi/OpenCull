@@ -162,10 +162,30 @@ public struct GrayImage: Sendable {
         return Embedding.normalized(cells.map { $0 - mean })
     }
 
-    public struct Exposure: Sendable, Equatable {
+    public struct Exposure: Codable, Sendable, Equatable {
         public var mean: Float
         public var highlightClipping: Float
         public var shadowClipping: Float
+    }
+
+    /// Sample the interior of a detected face; the outer box can include bright sky or clothing.
+    func faceExposure(in visibleBox: CGRect?) -> Exposure? {
+        guard let visible = visibleBox else { return nil }
+        let inner = visible.insetBy(dx: visible.width * 0.20, dy: visible.height * 0.20)
+        let x0 = Int(inner.minX * CGFloat(width)), x1 = min(width, Int(inner.maxX * CGFloat(width)))
+        let y0 = Int(inner.minY * CGFloat(height)), y1 = min(height, Int(inner.maxY * CGFloat(height)))
+        guard x1 - x0 >= 16, y1 - y0 >= 16 else { return nil }
+        var sum = 0, bright = 0, dark = 0
+        for y in y0..<y1 {
+            for x in x0..<x1 {
+                let value = pixels[y * width + x]
+                sum += Int(value)
+                if value >= 250 { bright += 1 }
+                if value <= 5 { dark += 1 }
+            }
+        }
+        let n = Float((x1 - x0) * (y1 - y0))
+        return Exposure(mean: Float(sum) / n / 255, highlightClipping: Float(bright) / n, shadowClipping: Float(dark) / n)
     }
 
     /// Mean brightness and the fraction of near-white (>= 250) and near-black (<= 5) pixels.

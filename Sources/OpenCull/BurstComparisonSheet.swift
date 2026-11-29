@@ -41,10 +41,7 @@ struct BurstComparisonSheet: View {
     nonisolated static func face(at index: Int?, in faces: [FaceInfo]) -> FaceInfo? {
         guard let index, faces.indices.contains(index) else { return nil }
         let face = faces[index]
-        let box = face.boundingBox
-        guard box.origin.x.isFinite, box.origin.y.isFinite, box.size.width.isFinite, box.size.height.isFinite,
-              box.size.width > 0, box.size.height > 0, box.minX >= 0, box.minY >= 0,
-              box.maxX <= 1.0001, box.maxY <= 1.0001 else { return nil }
+        guard face.visibleBoundingBox != nil else { return nil }
         return face
     }
 }

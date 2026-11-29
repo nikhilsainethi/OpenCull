@@ -9,7 +9,7 @@ public enum PersonBucket: String, Codable, CaseIterable, Sendable {
 }
 
 public enum ShootIdentitySource: String, Codable, Sendable {
-    case pending, seed, matched, manual
+    case pending, seed, matched, corroborated, manual
 }
 
 /// One person's appearance in one original. Two faces in a photo can have independent decisions.
@@ -37,6 +37,8 @@ public struct ShootPeopleIndex: Codable, Equatable, Sendable {
     private var photos: [String: Photo] = [:]
     private var nextPersonID = 1
     public private(set) var faces: [ShootPersonFace] = []
+    /// Face IDs in each unconfirmed recurring group, rebuilt from the active shoot.
+    public private(set) var repeatedMatches: [[String]] = []
     public init() {}
     private enum CodingKeys: String, CodingKey { case photos, nextPersonID }
     public var personIDs: [Int] { Array(Set(faces.compactMap(\.personID))).sorted() }
@@ -76,19 +78,23 @@ public struct ShootPeopleIndex: Codable, Equatable, Sendable {
     /// Omitted subfolders and temporarily unreadable files keep their decisions on disk.
     /// Supply empty evidence for a source to let the photographer assign its unmatched faces.
     public mutating func reconcile(items: [PhotoItem], fingerprints: [String: String],
-                                   descriptors: [String: [Int: [Float]]], options: ScoringOptions = .init(),
+                                   descriptors: [String: [Int: [Float]]], reviewOnly: [String: Set<Int>] = [:],
+                                   options: ScoringOptions = .init(),
                                    isCancelled: () -> Bool = { Task.isCancelled }) {
         var updated = self
-        if updated.rebuild(items: items, fingerprints: fingerprints, descriptors: descriptors, options: options, isCancelled: isCancelled) {
+        if updated.rebuild(items: items, fingerprints: fingerprints, descriptors: descriptors, reviewOnly: reviewOnly, options: options, isCancelled: isCancelled) {
             self = updated
         }
     }
 
     private mutating func rebuild(items: [PhotoItem], fingerprints: [String: String],
-                                  descriptors: [String: [Int: [Float]]], options: ScoringOptions, isCancelled: () -> Bool) -> Bool {
+                                  descriptors: [String: [Int: [Float]]], reviewOnly: [String: Set<Int>],
+                                  options: ScoringOptions, isCancelled: () -> Bool) -> Bool {
         var active = [String]()
         var seen = Set<String>()
         var gallery = Gallery()
+        var previouslyQueued = Set<String>()
+        var previouslyUnassigned = Set<String>()
         for item in items.sorted(by: { $0.id < $1.id }) where seen.insert(item.id).inserted {
             if isCancelled() { return false }
             guard let fingerprint = fingerprints[item.id], !fingerprint.isEmpty else { continue }
@@ -96,13 +102,28 @@ public struct ShootPeopleIndex: Codable, Equatable, Sendable {
             guard let a = item.analysis, item.analysisError == nil, a.pixelWidth > 0, a.pixelHeight > 0,
                   !a.analysisWarnings.contains(where: { $0.hasPrefix(PhotoAnalyzer.faceDetectionFailurePrefix) })
             else { continue }
-            let rows = Self.rows(item: item, analysis: a, previous: photos[item.id]?.rows ?? [],
-                                 fingerprint: fingerprint, options: options, isCancelled: isCancelled)
+            let prior = photos[item.id]?.rows ?? []
+            if nextPersonID > 1 {
+                // The shoot has established people, including any outside the
+                // current selection. A new analysis of an old unresolved face
+                // can justify a match, but a low score alone cannot seed a
+                // duplicate folder on refresh.
+                for row in prior where row.personID == nil && !row.isIgnored && row.faceIndex >= 0 {
+                    previouslyUnassigned.insert(row.id)
+                }
+            }
+            var rows = Self.rows(item: item, analysis: a, previous: prior, fingerprint: fingerprint,
+                                 options: options, isCancelled: isCancelled)
+            let supplemental = reviewOnly[item.id] ?? []
+            for i in rows.indices where rows[i].personID == nil && supplemental.contains(rows[i].faceIndex) {
+                rows[i].requiresIdentityConfirmation = true
+            }
             for row in rows {
+                if row.requiresIdentityConfirmation { previouslyQueued.insert(row.id) }
                 guard let person = row.personID else { continue }
                 gallery.knownPeople.insert(person)
                 if row.identitySource == .manual || row.identitySource == .seed,
-                   let vector = descriptors[item.id]?[row.faceIndex] {
+                   !supplemental.contains(row.faceIndex), let vector = descriptors[item.id]?[row.faceIndex] {
                     gallery.add(vector, person: person, manual: row.identitySource == .manual)
                 }
             }
@@ -113,27 +134,41 @@ public struct ShootPeopleIndex: Codable, Equatable, Sendable {
         for id in active {
             if isCancelled() { return false }
             guard var photo = photos[id] else { continue }
-            resolve(&photo.rows, evidence: descriptors[id] ?? [:], gallery: &gallery, isCancelled: isCancelled)
+            resolve(&photo.rows, evidence: descriptors[id] ?? [:], gallery: &gallery,
+                    previouslyUnassigned: previouslyUnassigned, isCancelled: isCancelled)
             faces.append(contentsOf: photo.rows)
             photos[id] = photo
         }
+        let repeated = RepeatedFaceMatcher.resolve(faces, descriptors: descriptors, reviewOnly: reviewOnly,
+                                                   primary: gallery.references.mapValues { $0.map(\.vector) },
+                                                   protected: previouslyQueued, isCancelled: isCancelled)
+        guard !isCancelled() else { return false }
+        for (row, target) in repeated.matches {
+            faces[row].personID = target
+            faces[row].identitySource = .corroborated
+            faces[row].candidatePersonIDs = []
+            faces[row].requiresIdentityConfirmation = false
+            commitRow(at: row)
+        }
+        // Another newly confirmed occupant can no longer be offered as a
+        // candidate to a different face in that frame.
+        let byPhoto = Dictionary(grouping: repeated.matches.keys, by: { faces[$0].photoID })
+        for i in faces.indices where faces[i].personID == nil {
+            if let new = byPhoto[faces[i].photoID] {
+                let taken = Set(new.compactMap { repeated.matches[$0] })
+                faces[i].candidatePersonIDs.removeAll(where: taken.contains)
+                commitRow(at: i)
+            }
+        }
+        repeatedMatches = repeated.groups.map { $0.map { faces[$0].id } }
         return !isCancelled()
     }
 
     private static func rows(item: PhotoItem, analysis: PhotoAnalysis, previous: [ShootPersonFace],
                              fingerprint: String, options: ScoringOptions, isCancelled: () -> Bool) -> [ShootPersonFace] {
         let boxes = analysis.faces.enumerated().compactMap { index, face -> (Int, CGRect)? in
-            let box = face.boundingBox
-            guard box.origin.x.isFinite, box.origin.y.isFinite, box.size.width.isFinite, box.size.height.isFinite,
-                  box.size.width > 0, box.size.height > 0, box.minX >= 0, box.minY >= 0,
-                  box.maxX <= 1.0001, box.maxY <= 1.0001 else { return nil }
+            guard let box = face.visibleBoundingBox else { return nil }
             return (index, box)
-        }
-        if boxes.isEmpty {
-            let wholePhotoRows = previous.filter { $0.faceIndex < 0 }
-            if !wholePhotoRows.isEmpty { return wholePhotoRows }
-            return [ShootPersonFace(id: key(item.id, fingerprint, -1, nil), photoID: item.id, faceIndex: -1,
-                automaticBucket: .review, reason: "No face could be assessed. Review the whole photo.")]
         }
         // Vision can return the same detections in another order on reopening.
         // Transfer manual decisions only on a unique geometric match in both directions.
@@ -153,23 +188,49 @@ public struct ShootPeopleIndex: Codable, Equatable, Sendable {
                 }
             }
         }
+        let protectedIDs = Set(previous.filter {
+            $0.manualBucket != nil || $0.identitySource == .manual || $0.isIgnored
+        }.map(\.id))
+        var rebound = Set<String>()
         let detected = boxes.indices.map { i in
             let (index, box) = boxes[i]
             let quality = PersonPhotoQuality.assess(analysis.faces[index], in: analysis, options: options)
             if oldForNew[i].count == 1, let j = oldForNew[i].first, newCountForOld[j] == 1 {
                 var row = prior[j]
+                rebound.insert(row.id)
                 row.faceIndex = index
                 row.boundingBox = box
                 row.automaticBucket = quality.0
                 row.reason = quality.1
                 return row
             }
-            return ShootPersonFace(id: key(item.id, fingerprint, index, box), photoID: item.id, faceIndex: index,
+            var id = key(item.id, fingerprint, index, box)
+            while protectedIDs.contains(id) { id += "-unmatched" }
+            return ShootPersonFace(id: id, photoID: item.id, faceIndex: index,
                                    boundingBox: box, automaticBucket: quality.0, reason: quality.1)
         }
-        // A manually added appearance is evidence from the photographer. Keep it
-        // when the detector finds other people on a subsequent scan.
-        return detected + previous.filter { $0.faceIndex < -1 || ($0.faceIndex == -1 && $0.personID != nil) }
+        // A changed detector or source representation can move or lose a box on
+        // the same original. Keep explicit choices attached to the whole photo
+        // when there is no unique matching face to inherit them.
+        var kept = previous.filter {
+            $0.faceIndex < -1 || ($0.faceIndex == -1 && (detected.isEmpty || $0.personID != nil || $0.isIgnored))
+        }
+        var nextIndex = min(-1, kept.map(\.faceIndex).min() ?? -1)
+        for var row in prior where protectedIDs.contains(row.id) && !rebound.contains(row.id) {
+            guard nextIndex > Int.min + 1 else { break }
+            nextIndex -= 1
+            row.faceIndex = nextIndex
+            row.boundingBox = nil
+            row.automaticBucket = .review
+            row.reason = "The face location changed during analysis. Review the whole photo."
+            row.candidatePersonIDs = []
+            kept.append(row)
+        }
+        if detected.isEmpty && kept.isEmpty {
+            return [ShootPersonFace(id: key(item.id, fingerprint, -1, nil), photoID: item.id, faceIndex: -1,
+                automaticBucket: .review, reason: "No face could be assessed. Review the whole photo.")]
+        }
+        return detected + kept
     }
 
     private static func key(_ path: String, _ fingerprint: String, _ index: Int, _ box: CGRect?) -> String {
@@ -203,7 +264,7 @@ public struct ShootPeopleIndex: Codable, Equatable, Sendable {
             // Exact search over bounded reference sets, including large events.
             guard ShootFaceMatcher.similarity(vector, vector) != nil else { return Proposal() }
             var hits = [(person: Int, score: Float)]()
-            var complete = true
+            var complete = knownPeople.count == references.count
             for (position, entry) in references.enumerated() {
                 if position.isMultiple(of: 128) && isCancelled() { return Proposal() }
                 let (person, refs) = entry
@@ -218,14 +279,14 @@ public struct ShootPeopleIndex: Codable, Equatable, Sendable {
             }
             hits.sort { $0.score != $1.score ? $0.score > $1.score : $0.person < $1.person }
             let candidates = hits.prefix(3).map(\.person)
-            guard let best = hits.first else { return Proposal(distinct: complete && knownPeople.count == references.count) }
+            guard let best = hits.first else { return Proposal(distinct: complete) }
             let separated = hits.count == 1 || best.score - hits[1].score >= 0.08
             return Proposal(candidates: candidates, match: complete && separated && best.score >= ShootFaceMatcher.autoThreshold ? best.person : nil)
         }
     }
 
     private mutating func resolve(_ rows: inout [ShootPersonFace], evidence: [Int: [Float]], gallery: inout Gallery,
-                                  isCancelled: () -> Bool) {
+                                  previouslyUnassigned: Set<String>, isCancelled: () -> Bool) {
         var occupied = Set(rows.compactMap(\.personID))
         var proposals = [Int: Proposal]()
         var claims = [Int: Int]()
@@ -248,7 +309,8 @@ public struct ShootPeopleIndex: Codable, Equatable, Sendable {
                 rows[i].personID = person
                 rows[i].identitySource = .matched
                 occupied.insert(person)
-            } else if proposal.distinct, nextPersonID < Int.max - 1, let vector = evidence[rows[i].faceIndex] {
+            } else if proposal.distinct, !previouslyUnassigned.contains(rows[i].id),
+                      nextPersonID < Int.max - 1, let vector = evidence[rows[i].faceIndex] {
                 rows[i].personID = nextPersonID
                 rows[i].identitySource = .seed
                 gallery.add(vector, person: nextPersonID, manual: false)
@@ -312,6 +374,7 @@ public struct ShootPeopleIndex: Codable, Equatable, Sendable {
         faces[i].requiresIdentityConfirmation = false
         faces[i].candidatePersonIDs = []
         commitRow(at: i)
+        removeFromRepeated(faceID)
         removeCandidate(target, from: source)
         clearUnavailableCandidate(previousPerson)
         return true
@@ -334,7 +397,46 @@ public struct ShootPeopleIndex: Codable, Equatable, Sendable {
         faces[i].manualBucket = nil
         faces[i].candidatePersonIDs = []
         commitRow(at: i)
+        removeFromRepeated(faceID)
         clearUnavailableCandidate(previousPerson)
+        return true
+    }
+
+    private mutating func removeFromRepeated(_ id: String) {
+        guard let i = repeatedMatches.firstIndex(where: { $0.contains(id) }) else { return }
+        repeatedMatches[i].removeAll { $0 == id }
+        if repeatedMatches[i].count < 2 { repeatedMatches.remove(at: i) }
+    }
+
+    /// Confirm the current group as one operation. If the target already occurs
+    /// in any affected photo, preserve every row and let the user review it.
+    @discardableResult public mutating func assignRepeated(faceID: String, to personID: Int?) -> Bool {
+        guard let g = repeatedMatches.firstIndex(where: { $0.contains(faceID) }) else { return false }
+        let group = Set(repeatedMatches[g])
+        let rows = faces.indices.filter { group.contains(faces[$0].id) }
+        let sources = Set(rows.map { faces[$0].photoID })
+        guard rows.count >= 2, rows.count == group.count, sources.count == rows.count,
+              rows.allSatisfy({ faces[$0].personID == nil && !faces[$0].isIgnored }) else { return false }
+        let target = personID ?? nextPersonID
+        if let personID {
+            guard faces.contains(where: { $0.personID == personID }),
+                  !faces.contains(where: { $0.personID == personID && sources.contains($0.photoID) }) else { return false }
+        } else {
+            guard nextPersonID < Int.max - 1 else { return false }
+            nextPersonID += 1
+        }
+        for i in rows {
+            faces[i].personID = target
+            faces[i].identitySource = .manual
+            faces[i].requiresIdentityConfirmation = false
+            faces[i].candidatePersonIDs = []
+            commitRow(at: i)
+        }
+        repeatedMatches.remove(at: g)
+        for i in faces.indices where sources.contains(faces[i].photoID) && faces[i].candidatePersonIDs.contains(target) {
+            faces[i].candidatePersonIDs.removeAll { $0 == target }
+            commitRow(at: i)
+        }
         return true
     }
 

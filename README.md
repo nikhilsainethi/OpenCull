@@ -4,7 +4,7 @@
 shoot, review technical suggestions, compare frames at full resolution, develop
 selections and export finished copies. General-photography defaults are included.
 
-**[⬇ Download OpenCull 0.5.0 for macOS (.dmg)](https://github.com/nikhilsainethi/OpenCull/releases/download/v0.5.0/OpenCull-0.5.0-macOS.dmg)**
+**[⬇ Download OpenCull 0.5.1 for macOS (.dmg)](https://github.com/nikhilsainethi/OpenCull/releases/download/v0.5.1/OpenCull-0.5.1-macOS.dmg)**
 
 For Apple Silicon and Intel Macs running macOS 14 or later.
 
@@ -47,8 +47,7 @@ verification mounts the DMG read-only and checks it holds the same signed univer
 app plus an Applications link. Packaging never installs an app or publishes a release.
 Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which tests, builds,
 verifies and publishes the DMG, ZIP and CLI as a GitHub Release. Previous generated outputs are preserved in `dist/.previous/`;
-unrelated `dist/` files are untouched. To change the numeric version, use
-`VERSION=0.5.1 ./scripts/build-app.sh` and `VERSION=0.5.1 ./scripts/verify-release.sh`.
+unrelated `dist/` files are untouched. To build another version, set the same `VERSION` for both scripts.
 For development, use `swift run OpenCull` or open `Package.swift` in Xcode.
 
 ## Import an album
@@ -56,7 +55,9 @@ For development, use `swift run OpenCull` or open `Package.swift` in Xcode.
 Use **Open Folder…** (⌘O) to work in place, or reopen a recent album from
 **Albums**. Enable **Include subfolders** to scan a folder tree. A single matching
 RAW/JPEG pair is combined when unambiguous; independent same-stem formats remain
-separately reviewable.
+separately reviewable. A readable camera JPEG supplies the measurements and face
+coordinates for its RAW+JPEG pair. OpenCull falls back to the RAW if the companion
+cannot be decoded. The RAW remains the primary original for editing and delivery.
 
 **Import** copies files, multiple folders or ZIP archives into a managed local
 album. Drag local files/folders/ZIPs onto the window; native file promises from
@@ -157,13 +158,16 @@ bundled SFace model. A new album starts its own person list. The same group phot
 can be Good for one person, Bad for another, and Needs review for a third.
 
 Inspect **Uncertain matches** to compare a face with a suggested person and
-confirm it, choose a different person, or start a new person. If detection misses
+confirm it, choose a different person, or start a new person. Under **Repeated faces to confirm**,
+select a set and choose **Review together…** to see its face crops. File the set under
+an existing or new person, or review a single appearance to remove an outlier. If detection misses
 someone, add that person to the photo manually. Ignore photos or detections you
 want to leave out. Each person's Good, Bad and Needs review collections reflect their own
 face and the frame's technical quality. You can change a decision or restore its
-automatic assessment. A sharp candid with a side glance can land in Needs review.
-Mark it Good if that expression suits the moment. Album-wide picks and rejects
-are independent.
+automatic assessment. General and candid shooting intents can mark a sharp,
+well-exposed face with open eyes Good when the subject looks away. Posed intents
+still check camera attention. Partial edge faces stay available for review.
+Album-wide picks and rejects are independent.
 
 **Export Good photos…** creates a fresh delivery folder with a Finder folder
 for each person who has Good photos. Shared Good photos are copied to each
